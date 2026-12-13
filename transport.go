@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -24,10 +23,7 @@ type HTTPDoer interface {
 }
 
 // TransportOptions configure a Transport. HTTP defaults to a client with a 30-second timeout that
-// follows no redirect; a relay that answers with one is unavailable for the request. A supplied
-// *http.Client is used as a copy that follows no redirect either, whatever its CheckRedirect says
-// (its transport, jar and timeout are kept). Any other HTTPDoer must not follow redirects; an
-// answer that came from another URL than the one asked is refused as a redirect. Headers are
+// follows no redirect; a relay that answers with one is unavailable for the request. Headers are
 // sent with every request, except Accept-Encoding, which is always identity so that answers are
 // read as sent. MinInterval spaces the requests of one Transport: zero keeps the default of 610
 // milliseconds, which matches a node's allowance of 100 requests per minute, and a negative value
@@ -86,15 +82,8 @@ func (s *SDK) NewTransport(ctx context.Context, p Profile, o TransportOptions) (
 	if len(p.API.Relays) == 0 {
 		return nil, &Error{Code: "NodeUnavailable", Message: "profile has no relays"}
 	}
-	switch client := o.HTTP.(type) {
-	case nil:
-		o.HTTP = &http.Client{Timeout: 30 * time.Second, CheckRedirect: noRedirect}
-	case *http.Client:
-		// The policy is the transport's, not the client's: a relay must not send the request, its
-		// headers and its body to a host the profile does not name.
-		own := *client
-		own.CheckRedirect = noRedirect
-		o.HTTP = &own
+	if o.HTTP == nil {
+		o.HTTP = &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	}
 	o.Headers = o.Headers.Clone()
 	t := &Transport{sdk: s, options: o, pause: wait, spacing: defaultInterval}
@@ -122,9 +111,6 @@ func (s *SDK) NewTransport(ctx context.Context, p Profile, o TransportOptions) (
 // Relays returns the relay URLs as the core writes them, in the order they are tried.
 func (t *Transport) Relays() []string { return slices.Clone(t.relays) }
 
-// noRedirect makes an http.Client return a redirect's own response instead of following it.
-func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-
 func wait(ctx context.Context, d time.Duration) error {
 	timer := time.NewTimer(d)
 	defer timer.Stop()
@@ -136,76 +122,41 @@ func wait(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// throttle waits for this request's turn. A request that is canceled while it waits gives its turn
-// back when no other request has queued behind it, so that it does not delay the next one.
+// throttle waits for this request's turn.
 func (t *Transport) throttle(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	t.mu.Lock()
 	now := time.Now()
 	at := t.next
 	if at.Before(now) {
 		at = now
 	}
-	end := at.Add(t.spacing)
-	t.next = end
+	t.next = at.Add(t.spacing)
 	t.mu.Unlock()
-	if err := wait(ctx, time.Until(at)); err != nil {
-		t.mu.Lock()
-		if t.next.Equal(end) {
-			t.next = at
-		}
-		t.mu.Unlock()
-		return err
-	}
-	return nil
+	return wait(ctx, time.Until(at))
 }
 
 // Send sends request to the first relay, and to the following relays when one is unavailable for
 // it: it cannot be reached, answers with a redirect or a server error (HTTP 5xx), declares or
 // sends an answer longer than the core's limit, or stays rate limited. The outcome is the last
 // relay's: its error, or its server error's answer.
-//
-// Send does not check which chain a relay serves. A caller that takes the answers of whichever
-// relay answers must hold each relay to its chain: IDRelay and IDChain.WaitFinal do, for every relay
-// they send to.
 func (t *Transport) Send(ctx context.Context, request NodeRequest) (NodeResponse, error) {
-	response, _, err := t.sendFrom(ctx, request, nil)
-	return response, err
-}
-
-// sendFrom is Send that also says which relay (as Relays writes it) the answer is from. When gate
-// is set, it is asked before a relay is used; a relay it refuses is unavailable for the request, as
-// one that cannot be reached, and the next is tried. The outcome is then the last relay's error.
-func (t *Transport) sendFrom(ctx context.Context, request NodeRequest, gate func(context.Context, string) error) (NodeResponse, string, error) {
 	var last error
 	var answer *NodeResponse
-	var answerFrom string
 	for _, relay := range t.relays {
-		if gate != nil {
-			if err := gate(ctx, relay); err != nil {
-				if ctx.Err() != nil {
-					return NodeResponse{}, "", ctx.Err()
-				}
-				last, answer = err, nil
-				continue
-			}
-		}
 		response, err := t.attempt(ctx, relay, request)
 		if err == nil && serverError(response) {
-			last, answer, answerFrom = nil, &response, relay
+			last, answer = nil, &response
 			continue
 		}
 		if code := errorCode(err); err == nil || (code != "NodeUnavailable" && code != "RateLimited") {
-			return response, relay, err
+			return response, err
 		}
 		last, answer = err, nil
 	}
 	if answer != nil {
-		return *answer, answerFrom, nil
+		return *answer, nil
 	}
-	return NodeResponse{}, "", last
+	return NodeResponse{}, last
 }
 
 // serverError reports whether response is a server error (HTTP 5xx), which makes its relay
@@ -292,12 +243,6 @@ func (t *Transport) fetch(ctx context.Context, relay string, request NodeRequest
 			return NodeResponse{}, ctx.Err()
 		}
 		return NodeResponse{}, unavailable(request.Method+" "+url, err)
-	}
-	// A doer that followed a redirect by itself answers from another URL than the one asked: its
-	// answer is not the relay's, and is refused as the redirect it came from.
-	if res.Request != nil && res.Request.URL != nil && res.Request.URL.String() != req.URL.String() {
-		_ = res.Body.Close()
-		return NodeResponse{}, &Error{Code: "NodeUnavailable", Message: fmt.Sprintf("%s %s was answered from another URL: the HTTP client followed a redirect, which the transport does not allow", request.Method, url)}
 	}
 	// A redirect would take the request to a host the profile does not name: the relay is
 	// unavailable for the request, as one that cannot be reached, and its body is not read.
@@ -399,19 +344,9 @@ func hidden(r rune) bool {
 	return unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp) || (r != ' ' && unicode.Is(unicode.Zs, r))
 }
 
-// DecodeJSON preserves wide integers in arbitrary node responses. The data is one JSON document,
-// with nothing but white space after it: a second value, or any other text, is an error.
+// DecodeJSON preserves wide integers in arbitrary node responses.
 func DecodeJSON(data []byte, out any) error {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
-	if err := decoder.Decode(out); err != nil {
-		return err
-	}
-	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
-		if err == nil {
-			err = errors.New("a second JSON value")
-		}
-		return fmt.Errorf("unexpected data after the JSON document: %w", err)
-	}
-	return nil
+	return decoder.Decode(out)
 }
