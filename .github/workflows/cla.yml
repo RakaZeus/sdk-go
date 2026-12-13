@@ -11,7 +11,7 @@ permissions: {}
 
 env:
   AGREEMENT: https://github.com/iceroot-network/.github/blob/prod/CLA.md
-  AGREEMENT_SHA256: 12322cf9b20dc8cb3a29a7dcbc079a5f7c7307460ee51d9150f14cc6a37ccdec
+  AGREEMENT_SHA256: 63d9ff14f4710f5e44eea1180c6a977779df8bbdbff95322c35e30a253f3a1f5
   SENTENCE: I have read the CLA Document and I hereby sign the CLA
   # NayiemW, trace-agent, github-actions[bot], dependabot[bot]
   TEAM_IDS: '37852059,195899228,41898282,49699333'
