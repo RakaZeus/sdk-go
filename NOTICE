@@ -401,7 +401,7 @@ no repository stated):
     THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS AND CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ====================================================================================================
-Third-party Rust code (193)
+Third-party Rust code (194)
 ====================================================================================================
 
 Each crate is listed with its version, its licence as its authors state it and, where they offer
@@ -569,6 +569,11 @@ equivalent 1.0.2
   Source: https://crates.io/crates/equivalent/1.0.2, https://github.com/indexmap-rs/equivalent
   Copyright (c) 2016--2023
   Authors: the equivalent developers (no copyright line in the package)
+
+foldhash 0.2.0
+  Licence: Zlib
+  Source: https://crates.io/crates/foldhash/0.2.0, https://github.com/orlp/foldhash
+  Copyright (c) 2024 Orson Peters
 
 form_urlencoded 1.2.2
   Licence: MIT OR Apache-2.0 (used under Apache-2.0)
@@ -1048,10 +1053,10 @@ serde_derive 1.0.229
   Source: https://crates.io/crates/serde_derive/1.0.229, https://github.com/serde-rs/serde
   Authors: Erick Tryzelaar, David Tolnay
 
-serde_json 1.0.151
+serde_json 1.0.157
   Licence: MIT OR Apache-2.0 (used under Apache-2.0)
-  Source: https://crates.io/crates/serde_json/1.0.151, https://github.com/serde-rs/json
-  Authors: Erick Tryzelaar, David Tolnay
+  Source: https://crates.io/crates/serde_json/1.0.157, https://github.com/serde-rs/json
+  Authors: the serde_json developers (no copyright line in the package)
 
 sha2 0.11.0
   Licence: MIT OR Apache-2.0 (used under Apache-2.0)
@@ -1295,9 +1300,9 @@ web-time 1.1.0
   Source: https://crates.io/crates/web-time/1.1.0, https://github.com/daxpedda/web-time
   Copyright 2023 dAxpeDDa
 
-webpki-root-certs 1.0.9
+webpki-root-certs 1.0.12
   Licence: CDLA-Permissive-2.0
-  Source: https://crates.io/crates/webpki-root-certs/1.0.9, https://github.com/rustls/webpki-roots
+  Source: https://crates.io/crates/webpki-root-certs/1.0.12, https://github.com/rustls/webpki-roots
   Authors: the webpki-root-certs developers (no copyright line in the package)
 
 windows-link 0.2.1
@@ -2283,6 +2288,26 @@ under Apache-2.0 above.
 
   The files under third-party/chromium are licensed as described in
   third-party/chromium/LICENSE.
+
+----- Zlib: the text for foldhash 0.2.0
+
+  This software is provided 'as-is', without any express or implied warranty. In
+  no event will the authors be held liable for any damages arising from the use of
+  this software.
+
+  Permission is granted to anyone to use this software for any purpose, including
+  commercial applications, and to alter it and redistribute it freely, subject to
+  the following restrictions:
+
+  1. The origin of this software must not be misrepresented; you must not claim
+      that you wrote the original software. If you use this software in a product,
+      an acknowledgment in the product documentation would be appreciated but is
+      not required.
+
+  2. Altered source versions must be plainly marked as such, and must not be
+      misrepresented as being the original software.
+
+  3. This notice may not be removed or altered from any source distribution.
 
 ----- Unicode-3.0: the text for icu_collections 2.3.0, icu_locale_core 2.3.0, icu_normalizer 2.3.0, icu_normalizer_data 2.3.0, icu_properties 2.3.0, icu_properties_data 2.3.0, icu_provider 2.3.1, litemap 0.8.3, potential_utf 0.1.6, tinystr 0.8.4, writeable 0.6.4, yoke 0.8.3, yoke-derive 0.8.3, zerofrom 0.1.8, zerofrom-derive 0.1.8, zerotrie 0.2.5, zerovec 0.11.8, zerovec-derive 0.11.6
 

@@ -422,3 +422,94 @@ func TestTransportKeepsTheCoresLimits(t *testing.T) {
 		t.Fatal(transport.limits)
 	}
 }
+
+// A request that is canceled while it waits for its turn gives the turn back: the next request is
+// not delayed by one that was never sent.
+func TestACanceledRequestGivesBackItsSlot(t *testing.T) {
+	s := testSDK(t)
+	relay := newTestRelay(t, nil)
+	const spacing = 400 * time.Millisecond
+	transport, err := s.NewTransport(context.Background(), IDDevnet(relay.URL+"/api"), TransportOptions{MinInterval: spacing})
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	if _, err = transport.Send(context.Background(), ping); err != nil {
+		t.Fatal(err)
+	}
+	// The second request would wait for the first's spacing, and is canceled while it waits.
+	waiting, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if _, err = transport.Send(waiting, ping); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("the waiting request: %v", err)
+	}
+	// One that was canceled before it started reserves nothing either.
+	done, stop := context.WithCancel(context.Background())
+	stop()
+	if _, err = transport.Send(done, ping); !errors.Is(err, context.Canceled) {
+		t.Fatalf("the canceled request: %v", err)
+	}
+	if _, err = transport.Send(context.Background(), ping); err != nil {
+		t.Fatal(err)
+	}
+	// The third request took the second turn, one spacing after the first, and not the third.
+	if elapsed := time.Since(started); elapsed < spacing-50*time.Millisecond || elapsed > spacing+250*time.Millisecond {
+		t.Fatalf("the request after two canceled ones was sent after %s, want about %s", elapsed, spacing)
+	}
+}
+
+func TestDecodeJSONTakesOneDocument(t *testing.T) {
+	var out struct {
+		Height json.Number `json:"height"`
+	}
+	if err := DecodeJSON([]byte("{\"height\": 18446744073709551615}\n\t "), &out); err != nil || out.Height.String() != "18446744073709551615" {
+		t.Fatalf("one document with white space after it: %v %v", out, err)
+	}
+	for _, text := range []string{`{"height":1} {"height":2}`, `{"height":1}{"height":2}`, `{"height":1} x`, `{"height":1} 7`} {
+		out.Height = ""
+		if err := DecodeJSON([]byte(text), &out); err == nil {
+			t.Errorf("%q was accepted with height %s", text, out.Height)
+		}
+	}
+}
+
+// The transport follows no redirect, whatever client the application gives it: an ordinary client
+// would send the request to the host the relay names, and a doer that follows one by itself has
+// its answer refused.
+func TestASuppliedClientFollowsNoRedirect(t *testing.T) {
+	s := testSDK(t)
+	elsewhere := newTestRelay(t, nil)
+	relay := newTestRelay(t, func(w http.ResponseWriter, r *http.Request) bool {
+		http.Redirect(w, r, elsewhere.URL+"/api/ping", http.StatusFound)
+		return true
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// A client with Go's default policy, which follows up to ten redirects.
+	transport := transportOf(t, s, TransportOptions{HTTP: &http.Client{}}, relay.URL+"/api")
+	if _, err := transport.Send(ctx, ping); errorCode(err) != "NodeUnavailable" || !strings.Contains(err.Error(), "redirect") {
+		t.Fatalf("an ordinary client: %v", err)
+	}
+	if elsewhere.asked("/api/ping") != 0 {
+		t.Fatalf("the redirect target was asked %d times", elsewhere.asked("/api/ping"))
+	}
+	// The caller's own client is not changed.
+	own := &http.Client{Timeout: time.Minute}
+	transportOf(t, s, TransportOptions{HTTP: own}, relay.URL+"/api")
+	if own.CheckRedirect != nil {
+		t.Fatal("the supplied client was modified")
+	}
+
+	// A doer that is not an *http.Client and follows redirects itself: the answer comes from
+	// another URL and is refused.
+	following := doerFunc(func(request *http.Request) (*http.Response, error) { return http.DefaultClient.Do(request) })
+	transport = transportOf(t, s, TransportOptions{HTTP: following}, relay.URL+"/api")
+	if _, err := transport.Send(ctx, ping); errorCode(err) != "NodeUnavailable" || !strings.Contains(err.Error(), "another URL") {
+		t.Fatalf("a doer that follows redirects: %v", err)
+	}
+}
+
+type doerFunc func(*http.Request) (*http.Response, error)
+
+func (f doerFunc) Do(request *http.Request) (*http.Response, error) { return f(request) }

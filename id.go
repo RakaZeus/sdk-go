@@ -74,7 +74,8 @@ type IDChain struct {
 
 // LoadIDChain reads the network description network (the network.json text) for p, an IceRoot
 // profile such as IDDevnet. A malformed description is InvalidNetwork; a chain that is not the
-// one p pins is ChainMismatch.
+// one p pins is ChainMismatch. A chain id or genesis hash that p leaves unpinned is pinned to the
+// description's, for the relays and the finality sessions opened on the chain.
 func (s *SDK) LoadIDChain(ctx context.Context, p Profile, network json.RawMessage) (*IDChain, error) {
 	var out struct {
 		Handle  uint32  `json:"handle"`
@@ -84,6 +85,16 @@ func (s *SDK) LoadIDChain(ctx context.Context, p Profile, network json.RawMessag
 		return nil, err
 	}
 	chain := out.Summary
+	// The chain the description names is the chain the profile is held to from here on: a profile
+	// that pinned only the chain id (or nothing) takes the identity of the network file it was just
+	// checked against, so that the relays opened on this chain are held to the genesis too, and not
+	// to whatever the first relay says.
+	if p.Chain.ChainID == "" {
+		p.Chain.ChainID = chain.ChainID
+	}
+	if p.Chain.GenesisHash == "" {
+		p.Chain.GenesisHash = chain.GenesisHash
+	}
 	chain.profile, chain.handle, chain.sdk = p, out.Handle, s
 	return &chain, nil
 }
