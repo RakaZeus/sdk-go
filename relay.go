@@ -5,12 +5,16 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"strconv"
+	"sync"
 )
 
-// IDRelay is the client of one relay's node API, held to the chain of an IDChain: the module builds
-// each request and decodes each answer, and a Transport sends the request. The relay's
-// configuration is read first and held to the chain (WrongChain for a relay of another chain id,
-// genesis hash or network). Release it when done.
+// IDRelay is the client of the node API of a transport's relays, held to the chain of an IDChain:
+// the module builds each request and decodes each answer, and a Transport sends the request. The
+// configuration of the relay that answers first is read and held to the chain (WrongChain for a
+// relay of another chain id, genesis hash or network). Every other relay a request fails over to is
+// held to the chain in the same way, once, before its answer is used: a relay that serves another
+// chain is skipped, and the request's error is WrongChain when no other relay answers. Release it
+// when done.
 //
 // Answers are JSON in the node's own field names (snake_case), with 64-bit and wider integers as
 // the node writes them (decimal strings). The reads a wallet needs for every transaction type:
@@ -29,6 +33,8 @@ type IDRelay struct {
 	chain         *IDChain
 	sdk           *SDK
 	handle        uint32
+	mu            sync.Mutex
+	checked       map[string]uint32 // the relays held to the chain, with the module session of each
 }
 
 // ConnectRelay reads the configuration of the relays of t and holds the answer to the chain c pins.
@@ -40,8 +46,8 @@ func (c *IDChain) ConnectRelay(ctx context.Context, t *Transport) (*IDRelay, err
 	if err := c.sdk.call(ctx, "idRelayNew", map[string]any{"profile": c.profile, "network": c.Name}, &started); err != nil {
 		return nil, err
 	}
-	relay := &IDRelay{chain: c, sdk: c.sdk, handle: started.Handle}
-	response, err := t.Send(ctx, started.Request)
+	relay := &IDRelay{chain: c, sdk: c.sdk, handle: started.Handle, checked: map[string]uint32{}}
+	response, from, err := t.sendFrom(ctx, started.Request, nil)
 	if err == nil {
 		relay.Configuration = json.RawMessage(response.Body)
 		args := answerArgs(0, response)
@@ -53,12 +59,84 @@ func (c *IDChain) ConnectRelay(ctx context.Context, t *Transport) (*IDRelay, err
 		_ = relay.Release(context.Background())
 		return nil, err
 	}
+	relay.checked[from] = started.Handle
 	return relay, nil
+}
+
+// checkRelay opens a module session for the relay url, reads its configuration from that relay
+// alone and holds it to the chain. It returns the session, which the caller releases, and the
+// configuration as the relay sent it. A relay that cannot be reached, answers with an error status
+// or serves another chain gives the error, with the chain's own codes (WrongChain).
+func (c *IDChain) checkRelay(ctx context.Context, t *Transport, url string) (uint32, json.RawMessage, error) {
+	var started struct {
+		Handle  uint32      `json:"handle"`
+		Request NodeRequest `json:"request"`
+	}
+	if err := c.sdk.call(ctx, "idRelayNew", map[string]any{"profile": c.profile, "network": c.Name}, &started); err != nil {
+		return 0, nil, err
+	}
+	release := func() {
+		_ = c.sdk.call(context.Background(), "idRelayRelease", map[string]any{"relay": started.Handle}, nil)
+	}
+	response, err := t.attempt(ctx, url, started.Request)
+	if err == nil && serverError(response) {
+		err = &Error{Code: "NodeUnavailable", Message: url + " answered the configuration with a server error"}
+	}
+	if err == nil {
+		args := answerArgs(0, response)
+		delete(args, "wait")
+		args["relay"] = started.Handle
+		err = c.sdk.call(ctx, "idRelayAccept", args, nil)
+	}
+	if err != nil {
+		release()
+		return 0, nil, err
+	}
+	return started.Handle, json.RawMessage(response.Body), nil
+}
+
+// gate holds a relay a request fails over to to the chain, once: it is the gate of Transport.sendFrom.
+func (r *IDRelay) gate(t *Transport) func(context.Context, string) error {
+	return func(ctx context.Context, url string) error {
+		r.mu.Lock()
+		_, known := r.checked[url]
+		r.mu.Unlock()
+		if known {
+			return nil
+		}
+		handle, _, err := r.chain.checkRelay(ctx, t, url)
+		if err != nil {
+			return err
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if _, again := r.checked[url]; again {
+			_ = r.sdk.call(context.Background(), "idRelayRelease", map[string]any{"relay": handle}, nil)
+			return nil
+		}
+		r.checked[url] = handle
+		return nil
+	}
 }
 
 // Release forgets the relay.
 func (r *IDRelay) Release(ctx context.Context) error {
-	return r.sdk.call(ctx, "idRelayRelease", map[string]any{"relay": r.handle}, nil)
+	r.mu.Lock()
+	handles := []uint32{r.handle}
+	for _, handle := range r.checked {
+		if handle != r.handle {
+			handles = append(handles, handle)
+		}
+	}
+	r.checked = nil
+	r.mu.Unlock()
+	var first error
+	for _, handle := range handles {
+		if err := r.sdk.call(ctx, "idRelayRelease", map[string]any{"relay": handle}, nil); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
 }
 
 // Raw prepares operation (see IDRelay), sends it through t and returns the answer's body as the
@@ -78,7 +156,7 @@ func (r *IDRelay) Raw(ctx context.Context, t *Transport, operation string, args 
 	defer func() {
 		_ = r.sdk.call(context.Background(), "idCallRelease", map[string]any{"call": call.Handle}, nil)
 	}()
-	response, err := t.Send(ctx, call.Request)
+	response, _, err := t.sendFrom(ctx, call.Request, r.gate(t))
 	if err != nil {
 		return nil, nil, err
 	}

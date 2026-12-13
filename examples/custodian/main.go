@@ -22,6 +22,8 @@ func run(args []string, env func(string) string, out io.Writer) error {
 	flags := flag.NewFlagSet("custodian", flag.ContinueOnError)
 	network := flags.String("network", "", "path of the network description (network.json) of the chain")
 	count := flags.Uint("count", 3, "address pool size, at most 10000")
+	first := flags.Uint("first", 0, "index of the first address of the pool: a large pool is derived in ranges, each run starting where the last one ended")
+	timeout := flags.Duration("timeout", 3*time.Minute, "the longest the whole run may take; every address is one derivation from the phrase, about 50 ms on one CPU, so 10000 need about ten minutes")
 	index := flags.Uint("index", 0, "address index of the key that signs")
 	message := flags.String("sign", "", "text to sign with the key at -index, and to verify in a second runtime")
 	if err := flags.Parse(args); err != nil {
@@ -36,6 +38,12 @@ func run(args []string, env func(string) string, out io.Writer) error {
 	if *index > 1<<31-1 {
 		return fmt.Errorf("index exceeds 2^31 - 1")
 	}
+	if *first > 1<<31-1 || uint64(*first)+uint64(*count) > 1<<31 {
+		return fmt.Errorf("first and count reach past index 2^31 - 1")
+	}
+	if *timeout <= 0 {
+		return fmt.Errorf("the timeout must be above zero")
+	}
 	phrase := env("ICEROOT_PHRASE")
 	if phrase == "" {
 		return fmt.Errorf("set ICEROOT_PHRASE to an existing recovery phrase")
@@ -44,27 +52,34 @@ func run(args []string, env func(string) string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
 	encode := json.NewEncoder(out).Encode
+	// An error that comes with the end of the run's time says so, and how to go on.
+	late := func(err error) error {
+		if ctx.Err() != nil {
+			return fmt.Errorf("the run did not finish within %s (-timeout): derive a large pool in ranges with -first and -count, or give a longer -timeout: %w", *timeout, err)
+		}
+		return err
+	}
 
 	// The offline runtime holds the phrase and the keys.
 	offline, err := sdk.New(ctx)
 	if err != nil {
-		return err
+		return late(err)
 	}
 	defer offline.Close(context.Background())
 	p := sdk.IDDevnet()
 	chain, err := offline.LoadIDChain(ctx, p, description)
 	if err != nil {
-		return err
+		return late(err)
 	}
 	defer chain.Release(context.Background())
-	addresses, err := offline.IDAddressPool(ctx, chain, phrase, sdk.AccountOptions{}, uint32(*count))
+	addresses, err := offline.IDAddressPool(ctx, chain, phrase, sdk.AccountOptions{Index: uint32(*first)}, uint32(*count))
 	if err != nil {
-		return err
+		return late(err)
 	}
-	if err = encode(map[string]any{"network": chain.Name, "chainId": chain.ChainID, "addresses": addresses}); err != nil {
+	if err = encode(map[string]any{"network": chain.Name, "chainId": chain.ChainID, "first": *first, "addresses": addresses}); err != nil {
 		return err
 	}
 	if *message == "" {
