@@ -149,14 +149,6 @@ Amounts are decimal strings in base units. Wherever a draft or an offer asks for
 - **History.** `DecodeTransaction` reads signed bytes with the chain's decoder into an `IDTransactionSummary`; `ParseNodeTransaction` and `DecodeNodeTransaction` do the same for a node's answer asked with `includeRaw`. `IDTransactionSummary.Activity()` gives a label and lines (`recipient`, `burned`, `holder`, `lock`, ...) for every kind, for a history row. The bytes of a lock claim or refund name only the lock, so `IDChain.NodeActivity(node, configuration, viewer)` (or `IDActivity.WithNodeOperations`) fills the amount, the asset and the account paid from the node's own operations. The indexer's history of an account also lists each block's own entry (the producer's payout and the donations, `metadata.kind` `block`), which has no sender, no type and no bytes: `IDNodeTransaction.IsBlockLevel()` tells it apart, `DecodeNodeTransaction` refuses it by name, and its `Operations` hold the credits. A swap is the taker's transaction: `ActivityFor(viewer)` writes it as `received` and `paid` for the taker and as `gave` and `got` for the maker.
 - **Vectors.** The asset group's operations, the key operations and the validator operations are replayed byte for byte against the vectors of Heartwood Core and of the Rust SDK, with synthetic and with real keys (see [testdata/vectors](testdata/vectors/README.md)).
 
-### Offline payout rehearsal
-
-Run `go run ./examples/payout` to check the [synthetic Programs export](https://github.com/iceroot-network/programs/tree/6a0b4fd17a7766298dc0b8791c4f4d8ab21fd1b8/tests/fixtures). The example uses the original files in `examples/payout/testdata`, public test keys and a synthetic network. Never fund these accounts or use real keys here.
-
-Call `SDK.LoadIDOfflineChain` with a local network description and independent `ChainIdentity` pins for the chain ID, genesis hash and `ice` prefix. For each approved instruction, pass the original sender, ordered recipients, base units and memo to `RehearseTransfer`. Supply the account nonce and fee separately. The method checks the sender, signs, verifies the signature and returns the decoded summary. Release the chain when finished.
-
-The offline handle has no relay, submission or polling methods. The live mainnet preset remains disabled. This example checks transaction construction only. Operators still need to confirm approval, signing authority, balances, current fees and finality before recording a payment.
-
 ### Votes, Transport & Finality
 
 - **Votes (`Vote`):** `select`, `evaluate`, `check`, `validate`, `split`, `voter`, `validateSnapshot` using the shared JSON schemas in [`iceroot-sdk-bindings`](https://github.com/iceroot-network/sdk-rust/tree/prod/crates/iceroot-sdk-bindings) (reason strings escape control/direction characters and consecutive ASCII spaces for safe review display).
@@ -174,8 +166,6 @@ The offline handle has no relay, submission or polling methods. The live mainnet
 go run ./examples/custodian -network network.json -count 10
 go run ./examples/custodian -network network.json -index 2 -sign "withdrawal approval 7"
 ```
-
-Every address is one derivation from the phrase (about 50 ms on one CPU), so the run's deadline is the caller's: `-timeout` (three minutes by default). The most one run derives is 10,000 addresses, which needs about ten minutes on one CPU; give it `-timeout 15m`, or derive the pool in ranges, each starting at the index the last one ended at (`-first 5000 -count 5000`).
 
 Run the test suite locally:
 
