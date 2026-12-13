@@ -106,10 +106,24 @@ func (c *IDChain) WaitFinal(ctx context.Context, t *Transport, transaction strin
 		sleep = wait
 	}
 
-	// The relay's configuration is read first and held to the chain.
-	response, err := t.Send(ctx, started.Request)
+	// The relay's configuration is read first and held to the chain. Every other relay a later
+	// request fails over to is held to the chain before its answer is used.
+	response, from, err := t.sendFrom(ctx, started.Request, nil)
 	if err != nil {
 		return FinalityResult{}, err
+	}
+	checked := map[string]bool{from: true}
+	gate := func(ctx context.Context, url string) error {
+		if checked[url] {
+			return nil
+		}
+		handle, _, err := c.checkRelay(ctx, t, url)
+		if err != nil {
+			return err
+		}
+		_ = s.call(context.Background(), "idRelayRelease", map[string]any{"relay": handle}, nil)
+		checked[url] = true
+		return nil
 	}
 	var step finalityStep
 	if err = s.call(ctx, "idFinalityWaitConfigure", answerArgs(started.Handle, response), &step); err != nil {
@@ -141,7 +155,7 @@ func (c *IDChain) WaitFinal(ctx context.Context, t *Transport, transaction strin
 		if err = s.call(ctx, "idFinalityWaitRequest", map[string]any{"wait": started.Handle}, &request); err != nil {
 			return FinalityResult{}, err
 		}
-		if response, err = t.Send(ctx, request); err != nil {
+		if response, _, err = t.sendFrom(ctx, request, gate); err != nil {
 			return FinalityResult{}, err
 		}
 		step = finalityStep{}

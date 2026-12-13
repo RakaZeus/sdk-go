@@ -16,11 +16,16 @@ func TestTimeLockWindowIsTheEndOfTheRound(t *testing.T) {
 		{tip: 0, clock: 0, earliest: 53},   // the first round holds slots 0 to 52
 		{tip: 10, clock: 10, earliest: 53}, // inside it
 		{tip: 51, clock: 51, earliest: 53},
-		{tip: 52, clock: 52, earliest: 106}, // the next block is in the second round
+		// The node picks the round of the wall clock, then floors the slot it judges at to the
+		// tip's plus 1: at the last slot of a round with the tip there, that is 53 and the
+		// earliest unlock slot is 54, not the next round's end.
+		{tip: 52, clock: 52, earliest: 54},
 		{tip: 53, clock: 53, earliest: 106},
 		{tip: 100, clock: 100, earliest: 106},
 		{tip: 100, clock: 130, earliest: 159}, // a clock ahead of the tip: slots went by empty
-		{tip: 130, clock: 100, earliest: 159}, // a clock behind the tip never counts
+		{tip: 130, clock: 100, earliest: 132}, // a clock behind the tip: the tip's slot plus 1 is judged
+		// The review's rounds: four seats and 53 seats, both at the last slot of a round.
+		{tip: 1006, clock: 1006, earliest: 1008},
 	} {
 		w, err := NewTimeLockWindow(epoch, blockTime, seats, at(c.tip), at(c.clock))
 		if err != nil || w.EarliestUnlockSlot != c.earliest || w.SafeUnlockSlot != c.earliest+seats || w.TipSlot != c.tip {
@@ -31,12 +36,17 @@ func TestTimeLockWindowIsTheEndOfTheRound(t *testing.T) {
 	// tip: the earliest slot is never more than a round and a slot past the tip.
 	for tip := uint64(0); tip < 200; tip++ {
 		w, _ := NewTimeLockWindow(epoch, blockTime, seats, at(tip), at(tip))
-		if w.EarliestUnlockSlot <= tip+1 || w.EarliestUnlockSlot > tip+1+seats || w.EarliestUnlockSlot%seats != 0 {
+		if w.EarliestUnlockSlot <= tip+1 || w.EarliestUnlockSlot > tip+1+seats || (w.EarliestUnlockSlot%seats != 0 && w.EarliestUnlockSlot != tip+2) {
 			t.Fatalf("tip %d: earliest %d", tip, w.EarliestUnlockSlot)
 		}
 		if tip+60 < w.EarliestUnlockSlot {
 			t.Fatalf("tip %d: tip+60 would be refused (earliest %d)", tip, w.EarliestUnlockSlot)
 		}
+	}
+	// Four seats, tip and clock both on the last slot of a round (slot 7): the node judges the
+	// transfer at slot 8 (the tip's plus 1) and takes an entry that unlocks at slot 9.
+	if w, err := NewTimeLockWindow(epoch, blockTime, 4, at(7), at(7)); err != nil || w.EarliestUnlockSlot != 9 || w.SafeUnlockSlot != 13 {
+		t.Fatalf("four seats at slot 7: %+v %v", w, err)
 	}
 	if _, err := NewTimeLockWindow(epoch, 0, seats, 0, 0); errorCode(err) != "InvalidArgument" {
 		t.Fatalf("a zero block time: %v", err)

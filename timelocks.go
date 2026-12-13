@@ -11,12 +11,15 @@ import (
 // it, and the clock that gives it.
 //
 // The node does not compare an entry's unlock slot with the slot of the next block: it compares it
-// with the LAST slot of the round of the pool's clock slot (assets.md, the "slot" row of the
-// context table; the clock slot is never below the tip's slot plus 1). A round holds RoundSlots
-// slots (the network's activeValidators), BlockTime seconds each, so on a network with 53 seats
-// "unlock in 20 slots" is refused as unlock_not_in_future for most of every round, and an entry
-// must name a slot after the end of the round the pool is in. Slots count from the network's epoch
-// (slot 0 starts the first round).
+// with the LAST slot of the round of the pool's clock (assets.md, the "slot" row of the context
+// table), and never with a slot below the tip's slot plus 1 (the earliest slot the next block can
+// have). The round is chosen first, from the wall clock alone; the tip's floor is applied to the
+// slot that gives. A round holds RoundSlots slots (the network's activeValidators), BlockTime
+// seconds each, so on a network with 53 seats "unlock in 20 slots" is refused as
+// unlock_not_in_future for most of every round, and an entry must name a slot after the end of the
+// round the pool is in. At the last slot of a round, with the tip there too, the node's slot is the
+// tip's plus 1 (the first slot of the next round), so the earliest slot is the tip's plus 2. Slots
+// count from the network's epoch (slot 0 starts the first round).
 //
 // A window is for the moment it was read. Read it again before signing, and when the signature
 // comes later (a device that confirms in person, a multisig) choose SafeUnlockSlot, which still
@@ -25,7 +28,8 @@ import (
 type IDTimeLockWindow struct {
 	// TipSlot is the slot of the chain's tip block.
 	TipSlot uint64
-	// ClockSlot is the slot of the clock the window was read with, never below TipSlot+1.
+	// ClockSlot is the slot of the clock the window was read with, never below TipSlot+1. The round
+	// the node judges is the wall clock's, before that floor (see IDTimeLockWindow).
 	ClockSlot uint64
 	// RoundSlots is the number of slots in a round (activeValidators).
 	RoundSlots uint32
@@ -33,7 +37,8 @@ type IDTimeLockWindow struct {
 	BlockTime uint32
 	// EpochUnix is the network's epoch, in seconds since 1970.
 	EpochUnix int64
-	// EarliestUnlockSlot is the first slot after the last slot of the clock's round: the smallest
+	// EarliestUnlockSlot is the first slot after the slot the node judges a transfer at: the last
+	// slot of the wall clock's round, or the tip's slot plus 1 if that is later. It is the smallest
 	// unlock slot the node takes now.
 	EarliestUnlockSlot uint64
 	// SafeUnlockSlot is EarliestUnlockSlot plus one round: the smallest slot that is still taken if
@@ -57,10 +62,13 @@ func NewTimeLockWindow(epochUnix int64, blockTime, roundSlots uint32, tipMs, now
 		return uint64(seconds-epochUnix) / uint64(blockTime)
 	}
 	w := IDTimeLockWindow{TipSlot: slotOf(tipMs), RoundSlots: roundSlots, BlockTime: blockTime, EpochUnix: epochUnix}
-	w.ClockSlot = max(slotOf(nowMs), w.TipSlot+1)
+	wall := slotOf(nowMs)
+	w.ClockSlot = max(wall, w.TipSlot+1)
 	n := uint64(roundSlots)
-	lastOfRound := (w.ClockSlot/n+1)*n - 1
-	w.EarliestUnlockSlot = lastOfRound + 1
+	// The node chooses the round of the wall clock's slot, then applies the floor of the tip's slot
+	// plus 1 to the last slot of that round.
+	lastOfRound := (wall/n+1)*n - 1
+	w.EarliestUnlockSlot = max(lastOfRound, w.TipSlot+1) + 1
 	w.SafeUnlockSlot = w.EarliestUnlockSlot + n
 	return w, nil
 }
