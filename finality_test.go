@@ -374,3 +374,55 @@ func TestFinalityCapabilitiesFollowTheRelaysConfigurationAndNothingElse(t *testi
 		t.Fatalf("error %v", err)
 	}
 }
+
+// A wait whose relay stops answering fails over to the next relay only after that relay's own
+// configuration was held to the chain: a relay of another genesis is skipped, and a relay of the
+// chain is asked for its configuration once.
+func TestWaitFinalHoldsAFailoverRelayToTheChain(t *testing.T) {
+	s := testSDK(t)
+	failing := func() map[string][]finRoute {
+		return map[string][]finRoute{
+			"/api/network/configuration": {{file: "network-configuration.answer.json"}},
+			"/api/block/transaction":     {{file: "error-node-syncing.answer.json", status: http.StatusServiceUnavailable}},
+		}
+	}
+	chainOf := func(first, second *finRelay) (*IDChain, *Transport) {
+		profile := NewIDDevnet(IDDevnetOptions{Relays: []string{first.URL + "/api", second.URL + "/api"}, ChainID: "27668", GenesisHash: finGenesis})
+		chain, err := s.LoadIDChain(context.Background(), profile, idNetwork(t, "iceroot-devnet", finGenesis))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = chain.Release(context.Background()) })
+		transport, err := s.NewTransport(context.Background(), profile, TransportOptions{MinInterval: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return chain, transport
+	}
+	var sleeps finSleeps
+
+	impostor := newFinRelay(t, map[string][]finRoute{
+		"/api/network/configuration": {{file: "network-configuration.other-genesis.answer.json"}},
+		"/api/block/transaction":     {{file: "block-transaction.enforced.answer.json"}},
+	})
+	chain, transport := chainOf(newFinRelay(t, failing()), impostor)
+	if _, err := chain.WaitFinal(context.Background(), transport, finGenTx, FinalityWaitOptions{Block: &finGenesisBlock, Sleep: sleeps.sleep}); errorCode(err) != "WrongChain" {
+		t.Fatalf("a wait that failed over to a relay of another genesis: %v", err)
+	}
+	if slices.Contains(impostor.asked(), "/block/transaction") {
+		t.Fatal("the transaction's view was read from a relay of another chain")
+	}
+
+	second := newFinRelay(t, map[string][]finRoute{
+		"/api/network/configuration": {{file: "network-configuration.answer.json"}},
+		"/api/block/transaction":     {{file: "block-transaction.enforced.answer.json"}},
+	})
+	chain, transport = chainOf(newFinRelay(t, failing()), second)
+	result, err := chain.WaitFinal(context.Background(), transport, finGenTx, FinalityWaitOptions{Block: &finGenesisBlock, Sleep: sleeps.sleep})
+	if err != nil || !result.Final || result.Block != finGenesisBlock {
+		t.Fatalf("a wait that failed over to a relay of the chain: %+v %v", result, err)
+	}
+	if got := second.asked(); !slices.Equal(got, []string{"/network/configuration", "/block/transaction"}) {
+		t.Fatalf("the second relay was asked %v", got)
+	}
+}
