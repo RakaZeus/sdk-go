@@ -20,10 +20,10 @@ type Endpoints struct {
 	Indexer string `json:"indexer,omitempty"`
 }
 
-// ChainIdentity is what a profile pins of its chain. A field left empty is not pinned.
+// ChainIdentity describes a network. LoadIDOfflineChain requires all three fields.
 type ChainIdentity struct {
-	// Hrp is the Bech32m prefix of addresses, "tice" or "ice". The core fills it in; it is not
-	// something a profile pins.
+	// Hrp is the Bech32m address prefix. Ordinary profiles derive it from the network.
+	// Offline rehearsals must explicitly pin "ice".
 	Hrp string `json:"hrp,omitempty"`
 	// ChainID is the chain id, a decimal string.
 	ChainID string `json:"chainId,omitempty"`
