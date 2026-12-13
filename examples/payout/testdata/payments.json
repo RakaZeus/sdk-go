@@ -1,0 +1,61 @@
+{
+  "format": "iceroot-unsigned-payments-v1",
+  "statement": "MONTH-2030-04",
+  "transactions": [
+    {
+      "entry": "ART-0001",
+      "pool": "campaigns",
+      "payment": {
+        "pool_address": "ice1lmuvnjt6f7v7a527zyrt43nj3d4m9u248nnwcjktj0tkn3xfk47qx6wc85",
+        "recipients": [
+          {
+            "address": "ice1fswpcyzh0sjr6z3m029zmkegmf9ar7fvsftnqqvsy5cs9tpwds3q9mea5y",
+            "amount": "20000000000000000003"
+          },
+          {
+            "address": "ice1e3g0cx8hyvefjrhwfz98nxz9jjslu7ay3w37sg3p8hfg48kaak7sgt4xqf",
+            "amount": "4999999999999999997"
+          }
+        ]
+      },
+      "fingerprint": "1a426bb5eb34f567e2679cb54af0f4289049debd65d395822cd852ca2db9f626",
+      "memo": "iceroot:pay:v1 ART-0001 1a426bb5eb34f567e2679cb54af0f4289049debd65d395822cd852ca2db9f626",
+      "amount": "25000000000000000000",
+      "related_party": false
+    },
+    {
+      "entry": "COM-0001",
+      "pool": "community",
+      "payment": {
+        "pool_address": "ice15cvu80xvfzfc08066c9tr2qtgrewx25mlql2m8rcekxvazvmsgfsva434c",
+        "recipients": [
+          {
+            "address": "ice1e3g0cx8hyvefjrhwfz98nxz9jjslu7ay3w37sg3p8hfg48kaak7sgt4xqf",
+            "amount": "7100000000000000000"
+          }
+        ]
+      },
+      "fingerprint": "82e425a0d48ab73b0a25709f0d3cdaf9e0051fd6bcf01dad600bad0803eba3c9",
+      "memo": "iceroot:pay:v1 COM-0001 82e425a0d48ab73b0a25709f0d3cdaf9e0051fd6bcf01dad600bad0803eba3c9",
+      "amount": "7100000000000000000",
+      "related_party": false
+    },
+    {
+      "entry": "ART-0002",
+      "pool": "campaigns",
+      "payment": {
+        "pool_address": "ice1lmuvnjt6f7v7a527zyrt43nj3d4m9u248nnwcjktj0tkn3xfk47qx6wc85",
+        "recipients": [
+          {
+            "address": "ice1fswpcyzh0sjr6z3m029zmkegmf9ar7fvsftnqqvsy5cs9tpwds3q9mea5y",
+            "amount": "1000000000000000001"
+          }
+        ]
+      },
+      "fingerprint": "60b9c7bffb7be7bc76481240c22e4dba45a4d5f512f8acde75612bd677fd82c4",
+      "memo": "iceroot:pay:v1 ART-0002 60b9c7bffb7be7bc76481240c22e4dba45a4d5f512f8acde75612bd677fd82c4",
+      "amount": "1000000000000000001",
+      "related_party": false
+    }
+  ]
+}
