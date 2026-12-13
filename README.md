@@ -194,12 +194,12 @@ python3 scripts/notice.py --check
 
 - **Documentation:** [IceRoot docs](https://docs.iceroot.com) · [Transport & finality](docs/transport.md) · [Memory & secrets](docs/memory.md) · [Development](docs/development.md) · [Measurements](docs/measurements.md) · [Telegram](https://t.me/monolabs_org)
 - **Security:** Report vulnerabilities privately via [SECURITY.md](https://github.com/iceroot-network/.github/blob/prod/SECURITY.md). Do not open public issues for vulnerabilities.
-- **Contributing:** See [CONTRIBUTING.md](https://github.com/iceroot-network/.github/blob/prod/CONTRIBUTING.md). Outside pull requests are not merged yet. See the Contributing section below.
+- **Contributing:** See [CONTRIBUTING.md](https://github.com/iceroot-network/.github/blob/prod/CONTRIBUTING.md).
 - **License:** [Apache-2.0](LICENSE). See the License section below.
 
 ## Contributing
 
-Outside pull requests are not merged yet. We need a contributor licence agreement first, and it is not live. When it is live, you will sign it once before your first pull request can be merged. Until then, please do not open pull requests with code, text or other files.
+Sign the IceRoot [Contributor License Agreement](https://github.com/iceroot-network/.github/blob/prod/CLA.md) once, on your first pull request, by commenting with the sentence the CLA check asks for. You keep your copyright. If you contribute for an employer, read section 8 of the agreement first.
 
 Issues are welcome. Please open one for a bug, a question or an idea. Private security reports are welcome too. Send them as the [security policy](https://github.com/iceroot-network/.github/blob/prod/SECURITY.md) describes. Do not put exploit details in a public issue.
 
