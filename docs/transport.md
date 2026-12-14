@@ -1,8 +1,12 @@
 # Transport
 
-The Go SDK carries the transport of a node API client and no client of its own yet: the module
-prepares nothing for the node API of the chain, so an application builds its requests and reads
-the answers itself, or through a client it writes on top of `Transport`.
+The Go SDK has two levels. The high level is the node API client: `IDChain.ConnectRelay` gives an
+`IDRelay` whose reads (`AccountDetails`, `AccountLocks`, `Lock`, `Read`, `Raw`, `TimeLockWindow`),
+`Submit` and `DraftOptions` have the module build each request and decode and check each answer,
+and `IDChain.WaitFinal` waits for finality the same way (see below). Use them; they are held to the
+chain of the profile. The low level is `Transport`, which sends a request someone else prepared and
+reads the answer as the relay sent it: an application that prepares its own requests, such as the
+finality figures that have no typed read, sends them through it and reads the answer itself.
 
 `SDK.NewTransport(ctx, profile, options)` makes the transport of the profile's relays, in the order
 the profile lists them. The core checks each relay URL and writes it without a trailing slash.
@@ -10,15 +14,21 @@ the profile lists them. The core checks each relay URL and writes it without a t
 follow the relay's URL, the body and the headers) and returns the `NodeResponse` (status, headers
 and body as UTF-8 text). HTTP uses context deadlines, a 30-second default timeout and conservative
 pacing of 610 milliseconds between requests (`TransportOptions.MinInterval` changes it; a negative
-value turns it off). `TransportOptions` also accepts an HTTP client and request headers. The
-transport does not check which chain a relay serves: that is for the caller, from the answers, as
-is the order in which uncertain submissions are retried (a transport failure after a transaction
+value turns it off); a request that is canceled while it waits gives its turn back. `TransportOptions`
+also accepts an HTTP client and request headers. A supplied `*http.Client` is used as a copy that
+follows no redirect, whatever its `CheckRedirect` says, and an answer that came from another URL
+than the one asked (a doer of another type that followed a redirect itself) is refused as a
+redirect. `Transport.Send` does not check which chain a relay serves: that is for the caller, from
+the answers, as is the order in which uncertain submissions are retried (a transport failure after a transaction
 was sent can mean uncertain acceptance, so look the transaction up before sending it again).
 
 The transport keeps the core's bounds (`transportLimits`), as its Rust and TypeScript clients do.
 A relay is unavailable for a request when it cannot be reached, when it answers with a redirect,
 which is never followed, or with a server error (HTTP 5xx), when it declares or sends an answer
-longer than 8 MiB, or when it stays rate limited. The next relay is then asked. When no other relay
+longer than 8 MiB, or when it stays rate limited. The next relay is then asked. `IDRelay` and
+`IDChain.WaitFinal` hold every relay they fail over to to the chain first, by that relay's own
+`/network/configuration`, once: a relay that serves another chain, even one of the same network name,
+is skipped and its answers are never used. When no other relay
 answers, the error is the last relay's, and a server error is returned as the answer, for the
 caller to read:
 
@@ -36,7 +46,7 @@ caller to read:
   the relay sent, is only in the details (`reason`), escaped and cut to 200 characters, as the
   core keeps a node's text.
 - Wide integers in an answer are decimal strings or numbers: `DecodeJSON` reads them without
-  rounding.
+  rounding. It reads one JSON document: a second value or other text after it is an error.
 
 ## Waiting for finality
 
@@ -75,6 +85,8 @@ exactly when the answer says the rules are enforced. For now it is read from the
 
 `IDChain.ConnectRelay(ctx, transport)` reads the relay's `/network/configuration`, holds the answer
 to the chain the profile pins (a relay of another chain is `WrongChain`) and returns an `IDRelay`.
+A profile that pins only the chain id, or nothing, takes the identity of the network file given to
+`LoadIDChain`, genesis hash included, so the first relay is held to it too.
 `IDRelay.Configuration` is the raw answer. `IDRelay.DraftOptions(ctx, transport, options)` adds the
 configuration and the network fees to the options of a draft, so that the draft follows the milestone
 in force (the asset release's switches, fee floors and limits) as the node does.
