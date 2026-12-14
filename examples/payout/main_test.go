@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"math/big"
 	"os"
 	"slices"
@@ -27,7 +29,15 @@ func TestProgramsExport(t *testing.T) {
 	if err := json.Unmarshal(data, &want); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := rehearse(context.Background(), export)
+	original, err := os.ReadFile("testdata/payments.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Keep the reference file identical to the public Programs fixture.
+	if fmt.Sprintf("%x", sha256.Sum256(original)) != "2ce0babb20000820629f03e074e1cde91b0a060354f5a1ab8d5d800a06a96a8e" {
+		t.Fatal("the bundled fixture differs from the Programs export")
+	}
+	rows, err := rehearse(context.Background(), original)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,6 +108,7 @@ func TestChangesRefusedBeforeSigning(t *testing.T) {
 	for _, bad := range [][]byte{
 		bytes.ReplaceAll(export, []byte("ART-0002"), []byte("ART-0001")),
 		bytes.ReplaceAll(export, []byte("campaigns"), []byte("unknown")),
+		append(bytes.Clone(export), ' '),
 		append(bytes.Clone(export), ' ', '{', '}'),
 		export[:len(export)/2],
 	} {

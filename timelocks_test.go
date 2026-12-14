@@ -8,7 +8,7 @@ import (
 )
 
 // The node judges a time-locked transfer at the last slot of the round of the clock. With 53 slots
-// to a round, the earliest unlock slot is the first slot of the next round.
+// to a round, the tip can raise the floor beyond the first slot of the next round.
 func TestTimeLockWindowIsTheEndOfTheRound(t *testing.T) {
 	const epoch, blockTime, seats = 1797012000, 8, 53
 	at := func(slot uint64) int64 { return (epoch + int64(slot)*blockTime) * 1000 }
@@ -20,6 +20,9 @@ func TestTimeLockWindowIsTheEndOfTheRound(t *testing.T) {
 		// tip's plus 1: at the last slot of a round with the tip there, that is 53 and the
 		// earliest unlock slot is 54, not the next round's end.
 		{tip: 52, clock: 52, earliest: 54},
+		{tip: 105, clock: 105, earliest: 107},
+		{tip: 158, clock: 158, earliest: 160},
+		{tip: 211, clock: 211, earliest: 213},
 		{tip: 53, clock: 53, earliest: 106},
 		{tip: 100, clock: 100, earliest: 106},
 		{tip: 100, clock: 130, earliest: 159}, // a clock ahead of the tip: slots went by empty
@@ -30,6 +33,12 @@ func TestTimeLockWindowIsTheEndOfTheRound(t *testing.T) {
 		w, err := NewTimeLockWindow(epoch, blockTime, seats, at(c.tip), at(c.clock))
 		if err != nil || w.EarliestUnlockSlot != c.earliest || w.SafeUnlockSlot != c.earliest+seats || w.TipSlot != c.tip {
 			t.Fatalf("tip %d clock %d: %+v %v, want earliest %d", c.tip, c.clock, w, err, c.earliest)
+		}
+		if err := w.Check([]IDTimeLockEntry{{UnlockSlot: uint32(c.earliest)}}); err != nil {
+			t.Fatalf("tip %d: earliest slot rejected: %v", c.tip, err)
+		}
+		if err := w.Check([]IDTimeLockEntry{{UnlockSlot: uint32(c.earliest - 1)}}); errorCode(err) != "BuildRefused" {
+			t.Fatalf("tip %d: expected refusal one slot early, got %v", c.tip, err)
 		}
 	}
 	// What the live devnet showed (53 seats): tip slot + 20 refused, tip slot + 60 accepted, for any
