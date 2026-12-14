@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	_ "embed"
@@ -10,6 +11,7 @@ import (
 	"fmt"
 	"log"
 	"math/big"
+	"os"
 	"strings"
 
 	iceroot "github.com/iceroot-network/sdk-go"
@@ -18,7 +20,6 @@ import (
 //go:embed testdata/payments.json
 var export []byte
 
-const digest = "2ce0babb20000820629f03e074e1cde91b0a060354f5a1ab8d5d800a06a96a8e"
 const network = `{"name":"offline-payout","chainId":70101,"hrp":"ice","genesisHash":"abababababababababababababababababababababababababababababababab","epoch":"2026-01-01T00:00:00Z","slip44":1,"token":{"symbol":"ROOT","decimals":18}}`
 
 type instruction struct {
@@ -59,7 +60,7 @@ func (tx instruction) check() error {
 
 func rehearse(ctx context.Context, data []byte) ([]iceroot.IDTransactionSummary, error) {
 	// Pin the complete reviewed example, including its statement and ordered entry set.
-	if fmt.Sprintf("%x", sha256.Sum256(data)) != digest {
+	if !bytes.Equal(data, export) {
 		return nil, fmt.Errorf("the Programs export has changed")
 	}
 	var statement struct {
@@ -115,7 +116,18 @@ func rehearse(ctx context.Context, data []byte) ([]iceroot.IDTransactionSummary,
 }
 
 func main() {
-	rows, err := rehearse(context.Background(), export)
+	data := export
+	if len(os.Args) > 2 {
+		log.Fatal("usage: payout [payments.json]")
+	}
+	if len(os.Args) == 2 {
+		var err error
+		data, err = os.ReadFile(os.Args[1])
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
+	rows, err := rehearse(context.Background(), data)
 	if err != nil {
 		log.Fatal(err)
 	}

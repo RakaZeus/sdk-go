@@ -8,7 +8,9 @@ Derive keys, build and sign wallet transactions, sign messages and v2 sign-in pa
 
 **Guides:** [SDK docs](https://docs.iceroot.com/developers/sdk/) · [Transport & finality](docs/transport.md) · [Memory & secret handling](docs/memory.md) · [Development](docs/development.md) · [Measurements](docs/measurements.md)
 
-> **Status:** Active pre-1.0 Go SDK (install from `prod` or pin a commit). Speaks the IceRoot chain's native formats: ML-DSA-65 keys derived from a recovery phrase or 32-byte seed, Bech32m addresses (`tice` on test networks, `ice` on mainnet), v2 sign-in messages, wallet transactions, relay transport, and finality polling. Heartwood Core `v0.1.0-testnet.1` and `https://api-testnet.iceroot.com/api` (`chain_id: 17668`, `genesis_hash: 355df584875be7a1f2d5c581afc3e6cb161e70fc9ea114922336139c16a9f454`) are live at height 1 ahead of public testnet block production on Friday, 11 December 2026 at 18:00 UTC and connectable via custom profile parameters (`NewIDDevnet`); mainnet remains inactive until launch. Use `Capabilities` to inspect what a profile supports.
+> **Status:** Active pre-1.0 Go SDK (install from `prod` or pin a commit). Speaks the IceRoot chain's native formats: ML-DSA-65 keys derived from a recovery phrase or 32-byte seed, Bech32m addresses (`tice` on test networks, `ice` on mainnet), v2 sign-in messages, wallet transactions, relay transport, and finality polling.
+>
+> The public testnet is live. See the [current block height](https://scan.iceroot.com/?net=testnet) and the latest [Heartwood Core release, v0.2.0-testnet.1](https://github.com/iceroot-network/heartwood-core/releases/tag/v0.2.0-testnet.1). Use `NewIDDevnet` to connect to `https://api-testnet.iceroot.com/api` (`chain_id: 17668`, `tice`, `genesis_hash: 355df584875be7a1f2d5c581afc3e6cb161e70fc9ea114922336139c16a9f454`). Mainnet remains inactive until launch. Use `Capabilities` to inspect what a profile supports.
 
 ---
 
@@ -87,7 +89,8 @@ func main() {
 
 ### Profiles & Chains
 
-- `NetworkPresets()["devnet"].Profile()`: DNS profile for chain `27668` (`tice` prefix), targeting `https://api-devnet.iceroot.com/api` and indexer `https://api-devnet.iceroot.com/indexer/api`. For the sealed public testnet (`chain_id: 17668`, `tice`, `genesis_hash: 355df584875be7a1f2d5c581afc3e6cb161e70fc9ea114922336139c16a9f454`), `https://api-testnet.iceroot.com/api` and `https://api-testnet.iceroot.com/indexer/api` are live at height 1 ahead of Friday, 11 December 2026 at 18:00 UTC and connectable via custom profile parameters (`NewIDDevnet`); the built-in mainnet preset (`7668`, `ice`) returns `InvalidProfile` until launch.
+- `NetworkPresets()["devnet"].Profile()`: DNS profile for chain `27668` (`tice` prefix), targeting `https://api-devnet.iceroot.com/api` and indexer `https://api-devnet.iceroot.com/indexer/api`.
+- For the [public testnet](https://scan.iceroot.com/?net=testnet) (`chain_id: 17668`, `tice`, `genesis_hash: 355df584875be7a1f2d5c581afc3e6cb161e70fc9ea114922336139c16a9f454`), use `NewIDDevnet` with relay `https://api-testnet.iceroot.com/api` and indexer `https://api-testnet.iceroot.com/indexer/api`. The built-in mainnet preset (`7668`, `ice`) returns `InvalidProfile` until launch.
 - `IDDevnet`, `NewIDDevnet`: local or private devnet profile with relays, optional indexer, and pinned chain ID and genesis hash.
 - `SDK.LoadIDChain`: strictly parses `network.json` and validates against the profile (`ChainMismatch` or `InvalidNetwork` on error). Release `IDChain` when finished. Use `Capabilities` to check supported network features.
 
@@ -153,6 +156,8 @@ Amounts are decimal strings in base units. Wherever a draft or an offer asks for
 
 Run `go run ./examples/payout` to check the [synthetic Programs export](https://github.com/iceroot-network/programs/tree/6a0b4fd17a7766298dc0b8791c4f4d8ab21fd1b8/tests/fixtures). The example uses the original files in `examples/payout/testdata`, public test keys and a synthetic network. Never fund these accounts or use real keys here.
 
+To replay the output of Programs' `scripts/prepare.py` for this example, run `go run ./examples/payout /path/to/payments.json`. It compares every byte with the bundled export before opening the offline chain. Even a change to whitespace requires a new review.
+
 Call `SDK.LoadIDOfflineChain` with a local network description and independent `ChainIdentity` pins for the chain ID, genesis hash and `ice` prefix. For each approved instruction, pass the original sender, ordered recipients, base units and memo to `RehearseTransfer`. Supply the account nonce and fee separately. The method checks the sender, signs, verifies the signature and returns the decoded summary. Release the chain when finished.
 
 The offline handle has no relay, submission or polling methods. The live mainnet preset remains disabled. This example checks transaction construction only. Operators still need to confirm approval, signing authority, balances, current fees and finality before recording a payment.
@@ -175,7 +180,7 @@ go run ./examples/custodian -network network.json -count 10
 go run ./examples/custodian -network network.json -index 2 -sign "withdrawal approval 7"
 ```
 
-Every address is one derivation from the phrase (about 50 ms on one CPU), so the run's deadline is the caller's: `-timeout` (three minutes by default). The most one run derives is 10,000 addresses, which needs about ten minutes on one CPU; give it `-timeout 15m`, or derive the pool in ranges, each starting at the index the last one ended at (`-first 5000 -count 5000`).
+The default timeout is three minutes. For up to 10,000 addresses, set a longer `-timeout` or split the pool into ranges with `-first` and `-count`. See the [full pool measurement and commands](examples/custodian/README.md).
 
 Run the test suite locally:
 

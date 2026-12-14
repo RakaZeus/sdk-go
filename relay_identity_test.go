@@ -106,6 +106,12 @@ func TestAChainLoadedFromAFileHoldsTheFirstRelayToItsGenesis(t *testing.T) {
 		} else if errorCode(err) != "WrongChain" {
 			t.Fatalf("a relay of another genesis than the file's: %v", err)
 		}
+		if !c.ok {
+			_, err = chain.WaitFinal(ctx, transport, finGenTx, FinalityWaitOptions{Block: &finGenesisBlock})
+			if errorCode(err) != "WrongChain" || c.relay.count("/block/transaction") != 0 {
+				t.Fatalf("finality must check the file's genesis before reading the transaction: %v", err)
+			}
+		}
 	}
 }
 

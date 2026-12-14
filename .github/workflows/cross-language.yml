@@ -103,4 +103,4 @@ jobs:
             echo '```text'
             grep -E 'differential_test.go|typescript_test.go|^--- (PASS|FAIL)|^(ok|FAIL)\s' "$RUNNER_TEMP/cross-language.log" || echo 'no result lines: the run did not reach its tests'
             echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"

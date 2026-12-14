@@ -513,3 +513,36 @@ func TestASuppliedClientFollowsNoRedirect(t *testing.T) {
 type doerFunc func(*http.Request) (*http.Response, error)
 
 func (f doerFunc) Do(request *http.Request) (*http.Response, error) { return f(request) }
+
+// A caller can instrument a client with a custom transport and allow redirects for
+// its own traffic. SDK requests must still stop at the original relay.
+func TestRedirectWithCustomRoundTripper(t *testing.T) {
+	s := testSDK(t)
+	target := newTestRelay(t, nil)
+	relay := newTestRelay(t, func(w http.ResponseWriter, r *http.Request) bool {
+		http.Redirect(w, r, target.URL+"/api/ping", http.StatusTemporaryRedirect)
+		return true
+	})
+	var trips, redirects atomic.Int32
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			trips.Add(1)
+			return http.DefaultTransport.RoundTrip(r)
+		}),
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			redirects.Add(1)
+			return nil
+		},
+	}
+	transport := transportOf(t, s, TransportOptions{HTTP: client}, relay.URL+"/api")
+	if _, err := transport.Send(t.Context(), ping); errorCode(err) != "NodeUnavailable" || !strings.Contains(err.Error(), "redirect") {
+		t.Fatalf("expected a refused redirect, got %v", err)
+	}
+	if trips.Load() != 1 || redirects.Load() != 0 || target.asked("/api/ping") != 0 {
+		t.Fatalf("trips %d, redirects %d, target requests %d", trips.Load(), redirects.Load(), target.asked("/api/ping"))
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
