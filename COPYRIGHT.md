@@ -19,8 +19,7 @@ texts are in [LICENSES/](LICENSES/). In short:
   icons, banners, social images, avatars and roots artwork. See
   `LICENSES/LicenseRef-MonoLabs-AllRightsReserved.txt` and
   [TRADEMARK.md](TRADEMARK.md). The code around these files keeps its own
-  licence. This repository holds no such file today. The rule is in place for
-  any that are added.
+  licence. The README banner (`banner.png`) is a brand asset.
 - **Third-party material:** it keeps its own licence and copyright notice. See
   [NOTICE](NOTICE) and the files themselves.
 

@@ -16,9 +16,7 @@ SPDX-License-Identifier = "Apache-2.0"
 # The WebAssembly module is built from Apache-2.0 crates and third-party crates. NOTICE lists
 # them and their licences. It is not changed by this map.
 
-# Brand assets: all rights reserved. This repository holds no logo, icon, banner or avatar file
-# today. These paths are here so that any file added under them is covered. The code around them
-# keeps its licence.
+# Brand assets: all rights reserved. The code around them keeps its licence.
 [[annotations]]
 path = [
   "brand/**",
