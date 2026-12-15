@@ -229,9 +229,10 @@ func (t *Transport) attempt(ctx context.Context, relay string, request NodeReque
 	return t.attemptRead(ctx, relay, request, nil)
 }
 
-// A history refresh and its retry share the original read's retry allowance.
-// Other calls retain the transport's normal rate-limit policy.
+// Keep the normal rate-limit policy on an ordinary read. Once a retry has
+// been used, do not start a history refresh or a new backoff sequence.
 func (t *Transport) attemptRead(ctx context.Context, relay string, request NodeRequest, retried *bool) (NodeResponse, error) {
+	allowBackoff := retried == nil || !*retried
 	for attempt := uint32(0); ; attempt++ {
 		if err := t.throttle(ctx); err != nil {
 			return NodeResponse{}, err
@@ -253,7 +254,7 @@ func (t *Transport) attemptRead(ctx context.Context, relay string, request NodeR
 		if err = t.sdk.call(ctx, "backoffDelay", args, &delay); err != nil {
 			return NodeResponse{}, err
 		}
-		if delay == nil || *delay > t.limits.MaxRetryAfterMs || (retried != nil && *retried) {
+		if delay == nil || *delay > t.limits.MaxRetryAfterMs || !allowBackoff {
 			details, _ := json.Marshal(map[string]any{"retryAfterSeconds": seconds})
 			return NodeResponse{}, &Error{Code: "RateLimited", Message: "rate limited by the node", Details: details}
 		}

@@ -37,8 +37,7 @@ caller to read:
   decompressing. At most 8 MiB is read; the rest of a longer answer is not.
 - A successful answer must be UTF-8 text; otherwise it is `BadResponse`, and no other relay is
   asked, because the relay did answer. An error status keeps its meaning without the body's text.
-- For block reads through `IDRelay`, rate limiting and history negotiation share one retry.
-  For other reads, after HTTP 429 the wait is the core's `backoffDelay`: 2 seconds, doubling, for three retries, or
+- After HTTP 429 the wait is the core's `backoffDelay`: 2 seconds, doubling, for three retries, or
   the node's `Retry-After` in whole seconds when that is longer. A relay that asks for more than
   a minute, or whose retries are spent, is not waited for. When no other relay answers, the error
   is `RateLimited`, with the node's `retryAfterSeconds` in its details.
@@ -135,7 +134,9 @@ the number 1 and follows the same rule. Pool reads always omit the field.
 
 If a lookup or an entire block needs negotiation, the relay returns HTTP 400,
 code 1000, with `history_version_required` for `history_version`. The SDK refreshes
-options on that URL and retries once if advertised. Each request is paced. An
+options on that URL and retries once if advertised. Each request is paced. A
+read that already retried after HTTP 429 does not start a history refresh.
+Neither the refresh nor its retry starts another backoff sequence. An
 `unknown_field` refusal clears that relay's history version and returns immediately.
 Inspect the `refusal` and `field` members of `Error.Details` on a `Node` error.
 

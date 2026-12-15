@@ -604,3 +604,15 @@ func TestOnlyTheExactHistoryRefusalRefreshesOptions(t *testing.T) {
 		}
 	}
 }
+
+func TestUnconfiguredBlockKeepsTheTransportBackoff(t *testing.T) {
+	limited := historyExchange{"one.example", "/block", false, 429, nil}
+	relay, transport, replay := connectHistory(t, limited, limited,
+		historyExchange{"one.example", "/block", false, 200, historyCapture(t, "7")})
+	var sleeps finSleeps
+	transport.pause = sleeps.sleep
+	_, err := relay.Read(t.Context(), transport, "block", map[string]any{"block": map[string]int{"index": 2}, "includeRaw": true})
+	if err != nil || len(sleeps.asked) != 2 || replay.bodies[1] != replay.bodies[2] || replay.bodies[1] != replay.bodies[3] {
+		t.Fatalf("unconfigured backoff: %v, %v", sleeps.asked, err)
+	}
+}
