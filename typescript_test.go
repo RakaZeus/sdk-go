@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
+	"reflect"
 	"testing"
 )
 
@@ -64,11 +65,17 @@ func TestTypeScriptParity(t *testing.T) {
 			IssuedAt   int64
 			ExpiresAt  int64
 			Signed     MessageSignature
+			Activity   IDActivity
 		}
 		if err = json.Unmarshal(scanner.Bytes(), &c); err != nil {
 			t.Fatal(err)
 		}
 		switch c.Kind {
+		case "activity":
+			got, err := chain.NodeActivity(ctx, historyTransaction(t, "sealed"), nil, "")
+			if err != nil || !reflect.DeepEqual(got, c.Activity) {
+				t.Fatalf("sealed transfer: Go %+v (%v), TypeScript %+v", got, err, c.Activity)
+			}
 		case "phrase":
 			a, err := s.IDAccountFromPhrase(ctx, chain, c.Phrase, AccountOptions{Account: c.Account, Index: c.Index, Passphrase: c.Passphrase})
 			if err != nil {
@@ -112,6 +119,10 @@ func TestTypeScriptParity(t *testing.T) {
 	if err = scanner.Err(); err != nil {
 		t.Fatal(err)
 	}
+	if counts["activity"] != 1 {
+		t.Fatalf("expected one sealed activity, got %d", counts["activity"])
+	}
+	t.Log("sealed transfer activity matches TypeScript")
 	if counts["phrase"] != 200 || counts["signature"] != 200 || counts["signin"] != 200 {
 		t.Fatalf("expected 200 cases of each kind, got %v", counts)
 	}

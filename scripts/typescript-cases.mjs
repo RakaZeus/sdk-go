@@ -1,6 +1,7 @@
 // Compare the public TypeScript package with the Go host using deterministic inputs: the keys of
 // recovery phrases and of seeds, the sign-in message, and message signatures, which the Go side
 // verifies (the TypeScript module signs but does not verify ML-DSA-65 signatures).
+import { readFileSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
@@ -14,6 +15,20 @@ const network = {
 };
 const chain = id.IdChain.load(profile, network);
 const phrase = 'abandon '.repeat(23) + 'art';
+// Project the TypeScript activity into the Go history row's vocabulary.
+const fixture = new URL('../testdata/v2/sealed-v1/block-transaction.sealed.json', import.meta.url);
+const row = id.readActivity(JSON.parse(readFileSync(fixture, 'utf8')).transaction);
+if (row.detail.kind !== 'transfer') throw new Error('expected a transfer');
+console.log(JSON.stringify({
+  kind: 'activity',
+  activity: {
+    id: row.id, kind: row.kind, label: 'send', sender: row.sender,
+    nonce: Number(row.nonce), fee: row.fee.toString(), memo: row.memo,
+    lines: row.detail.outputs.map(({address, amount}) => ({
+      role: 'recipient', address, asset: row.detail.asset, amount: amount.toString(),
+    })),
+  },
+}));
 const count = 200;
 for (let i = 0; i < count; i++) {
   const passphrase = `cross-language ${i} café`;
