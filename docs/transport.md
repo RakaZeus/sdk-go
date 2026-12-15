@@ -37,7 +37,8 @@ caller to read:
   decompressing. At most 8 MiB is read; the rest of a longer answer is not.
 - A successful answer must be UTF-8 text; otherwise it is `BadResponse`, and no other relay is
   asked, because the relay did answer. An error status keeps its meaning without the body's text.
-- After HTTP 429 the wait is the core's `backoffDelay`: 2 seconds, doubling, for three retries, or
+- For block reads through `IDRelay`, rate limiting and history negotiation share one retry.
+  For other reads, after HTTP 429 the wait is the core's `backoffDelay`: 2 seconds, doubling, for three retries, or
   the node's `Retry-After` in whole seconds when that is longer. A relay that asks for more than
   a minute, or whose retries are spent, is not waited for. When no other relay answers, the error
   is `RateLimited`, with the node's `retryAfterSeconds` in its details.
@@ -62,7 +63,10 @@ between two requests (`FinalityWaitOptions.Interval`, two seconds by default) an
 with the context. The relay's configuration is read first and held to the chain, and a relay of
 another chain is `WrongChain`. Then the module names what to ask: the transaction in the pool, in its
 block (`/block/transaction`), and the finalized height (`/network/status`). Only the transaction's own
-view, read in its block, makes it final; the finalized height only says when to read it again.
+view, read in its block, makes it final. The finalized height only says when to read it again.
+If a block lookup needs history v1, the wait asks the responding relay for its options and
+retries there once if supported. A sealed row must itself say `finalized: true`.
+A decode error or an unresolved refusal ends the wait with an error.
 
 It returns a `FinalityResult`: `Final` with the `Block`, or the `Reason` the wait ended without that:
 `FinalityNotEnforced` (the network does not enforce finality) or `FinalityBlockUnknown`. The relay has
@@ -100,3 +104,49 @@ account, by role and kind, a page at a time) and `Lock`. `Submit` sends 1 to 40 
 and returns the node's verdict for each: accepted, broadcast, excess and invalid (with a refusal
 reason). A transport failure after the request was sent can mean the transaction was accepted: look it
 up (`mempoolTransaction`, `blockTransaction`) before sending it again.
+
+## Transaction history v1
+
+Sealing is not active on any network. A relay advertises history formats through
+`/network/options`. The configuration used for chain identity and fee rules does
+not select a history format.
+
+```go
+if _, err := relay.Read(ctx, transport, "networkOptions", nil); err != nil {
+    return err
+}
+answer, err := relay.Read(ctx, transport, "blockTransaction", map[string]any{
+    "block": block, "transaction": hash, "includeRaw": true,
+})
+if err != nil {
+    return err
+}
+tx, err := iceroot.ParseNodeTransaction(answer)
+if err != nil {
+    return err
+}
+activity, err := chain.NodeActivity(ctx, tx, relay.Configuration, viewer)
+```
+
+Each checked relay keeps its own options in memory. `block` and `blockTransaction`
+send `history_version: 1` only when that relay lists 1 in `history_versions`. The
+optional argument `historyVersion` (also accepted as `history_version`) must be
+the number 1 and follows the same rule. Pool reads always omit the field.
+
+If a lookup or an entire block needs negotiation, the relay returns HTTP 400,
+code 1000, with `history_version_required` for `history_version`. The SDK refreshes
+options on that URL and retries once if advertised. Each request is paced. An
+`unknown_field` refusal clears that relay's history version and returns immediately.
+Inspect the `refusal` and `field` members of `Error.Details` on a `Node` error.
+
+Read each row's `Metadata.WitnessStatus`. It is empty for the original response
+format, `"full"` for a negotiated transaction with its witness, or `"sealed"`
+when the original witness is gone. A sealed transaction has no signed bytes
+even with `includeRaw`. Its `Size` is nil if the original length is unknown.
+`Unsigned`, `WitnessDigest` and an optional `CarriedKey` describe the history
+record. Never submit or verify `Unsigned` as a signed transaction.
+
+`DecodeNodeTransaction` and `VerifyNodeTransaction` return `SealedTransaction`
+for a sealed row. `NodeActivity` can still display its body, including the
+amounts credited by lock operations. For block-level rewards and donations,
+check `tx.IsBlockLevel()` and read `tx.Operations` directly.
