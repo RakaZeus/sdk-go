@@ -44,22 +44,29 @@ func (c *IDChain) DecodeTransaction(ctx context.Context, signed []byte, configur
 // IDNodeTransaction is the part of a node's transaction answer (blockTransaction, mempoolTransaction,
 // a block's transactions) a history reader needs: the operations the node lists, one per account
 // change, with their types and amounts, and the transaction's own description. Read the answer with
-// includeRaw to get Metadata.Raw, which DecodeNodeTransaction decodes.
+// includeRaw to get signed bytes for full rows. A sealed row has only a body and
+// operations for display. Metadata.Size is nil when its original length is unknown.
 type IDNodeTransaction struct {
 	TransactionIdentifier struct {
 		Hash string `json:"hash"`
 	} `json:"transaction_identifier"`
 	Operations []IDNodeOperation `json:"operations"`
 	Metadata   struct {
-		Kind      string  `json:"kind"`
-		Position  *uint64 `json:"position"`
-		TypeName  string  `json:"type_name"`
-		Nonce     uint64  `json:"nonce,string"`
-		Sender    string  `json:"sender"`
-		Fee       string  `json:"fee"`
-		Memo      string  `json:"memo"`
-		Raw       string  `json:"raw"`
-		Finalized *bool   `json:"finalized"`
+		Kind          string          `json:"kind"`
+		Position      *uint64         `json:"position"`
+		TypeName      string          `json:"type_name"`
+		Nonce         uint64          `json:"nonce,string"`
+		Sender        string          `json:"sender"`
+		Fee           string          `json:"fee"`
+		Memo          string          `json:"memo"`
+		Body          json.RawMessage `json:"body,omitempty"`
+		Size          *int            `json:"size,omitempty"`
+		WitnessStatus string          `json:"witness_status,omitempty"`
+		Unsigned      string          `json:"unsigned,omitempty"`
+		WitnessDigest string          `json:"witness_digest,omitempty"`
+		CarriedKey    string          `json:"carried_key,omitempty"`
+		Raw           string          `json:"raw,omitempty"`
+		Finalized     *bool           `json:"finalized"`
 	} `json:"metadata"`
 }
 
@@ -105,19 +112,35 @@ func ParseNodeTransaction(answer json.RawMessage) (IDNodeTransaction, error) {
 // Operations instead, and its identifier is the block's.
 func (t IDNodeTransaction) IsBlockLevel() bool { return t.Metadata.Kind == "block" }
 
-// DecodeNodeTransaction decodes the transaction bytes a node answer carries (its raw member, asked
-// for with includeRaw): the exact transaction, read with the chain's own decoder, for the history
-// of any kind of transaction.
-func (c *IDChain) DecodeNodeTransaction(ctx context.Context, transaction IDNodeTransaction, configuration json.RawMessage) (IDTransactionSummary, error) {
-	if transaction.IsBlockLevel() {
-		return IDTransactionSummary{}, &Error{Code: "InvalidArgument", Message: "a block's own entry (its reward and donations) is not a transaction: read its operations"}
+// signedBytes is the single boundary between node history and signed-byte APIs.
+// A status of sealed takes precedence even over a contradictory raw field.
+func (t IDNodeTransaction) signedBytes() ([]byte, error) {
+	if t.IsBlockLevel() {
+		return nil, &Error{Code: "InvalidArgument", Message: "a block's own entry (its reward and donations) is not a transaction: read its operations"}
 	}
-	if transaction.Metadata.Raw == "" {
-		return IDTransactionSummary{}, &Error{Code: "InvalidArgument", Message: "the transaction has no raw bytes: ask the node with includeRaw"}
+	switch t.Metadata.WitnessStatus {
+	case "sealed":
+		return nil, &Error{Code: "SealedTransaction", Message: "the original witness is no longer stored and the transaction cannot be verified"}
+	case "", "full":
+	default:
+		return nil, &Error{Code: "BadResponse", Message: "unknown transaction witness status"}
 	}
-	raw, err := hex.DecodeString(transaction.Metadata.Raw)
+	if t.Metadata.Raw == "" {
+		return nil, &Error{Code: "InvalidArgument", Message: "the transaction has no raw bytes: ask the node with includeRaw"}
+	}
+	raw, err := hex.DecodeString(t.Metadata.Raw)
 	if err != nil {
-		return IDTransactionSummary{}, &Error{Code: "BadResponse", Message: "the raw transaction is not hexadecimal"}
+		return nil, &Error{Code: "BadResponse", Message: "the raw transaction is not hexadecimal"}
+	}
+	return raw, nil
+}
+
+// DecodeNodeTransaction decodes signed bytes requested with includeRaw.
+// For a sealed row it returns SealedTransaction. Use NodeActivity to read the row.
+func (c *IDChain) DecodeNodeTransaction(ctx context.Context, transaction IDNodeTransaction, configuration json.RawMessage) (IDTransactionSummary, error) {
+	raw, err := transaction.signedBytes()
+	if err != nil {
+		return IDTransactionSummary{}, err
 	}
 	return c.DecodeTransaction(ctx, raw, configuration)
 }
