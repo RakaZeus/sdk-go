@@ -48,38 +48,29 @@ func TestTypeScriptParity(t *testing.T) {
 	scanner := bufio.NewScanner(out)
 	scanner.Buffer(make([]byte, 4096), 1<<20)
 	counts := map[string]int{}
-	var page struct {
-		Transactions []struct {
-			Transaction IDNodeTransaction `json:"transaction"`
-		} `json:"transactions"`
-	}
-	if err := json.Unmarshal(historyFixture(t, "search.mixed"), &page); err != nil {
-		t.Fatal(err)
-	}
-	views := []IDNodeTransaction{historyTransaction(t, "sealed")}
-	for _, entry := range page.Transactions {
-		views = append(views, entry.Transaction)
-	}
+	views := append([]IDNodeTransaction{historyTransaction(t, "sealed")}, historyPage(t, "search.mixed")...)
 	for scanner.Scan() {
 		var c struct {
-			Kind                                     string
-			Phrase                                   string
-			Passphrase                               string
-			Message                                  string
-			Address                                  string
-			PublicKey                                string
-			Path                                     string
-			Account                                  uint32
-			Index                                    uint32
-			Seed                                     string
-			Origin                                   string
-			Nonce                                    string
-			IssuedAt                                 int64
-			ExpiresAt                                int64
-			Signed                                   MessageSignature
-			Activity                                 IDActivity
-			Size                                     *int
-			WitnessStatus, WitnessDigest, CarriedKey string
+			Kind          string
+			Phrase        string
+			Passphrase    string
+			Message       string
+			Address       string
+			PublicKey     string
+			Path          string
+			Account       uint32
+			Index         uint32
+			Seed          string
+			Origin        string
+			Nonce         string
+			IssuedAt      int64
+			ExpiresAt     int64
+			Signed        MessageSignature
+			Activity      IDActivity
+			Size          *int
+			WitnessStatus string
+			WitnessDigest string
+			CarriedKey    string
 		}
 		if err = json.Unmarshal(scanner.Bytes(), &c); err != nil {
 			t.Fatal(err)

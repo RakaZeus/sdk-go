@@ -1,6 +1,7 @@
 package iceroot
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"reflect"
@@ -190,21 +191,55 @@ func TestNegotiatedActivityMatchesSignedTransactions(t *testing.T) {
 		check(view, full[i])
 	}
 	for _, name := range []string{"search.mixed", "search.full-negotiated"} {
-		var page struct {
-			Transactions []struct {
-				Transaction IDNodeTransaction `json:"transaction"`
-			} `json:"transactions"`
+		page := historyPage(t, name)
+		if len(page) != len(full) {
+			t.Fatalf("%s: got %d transactions", name, len(page))
 		}
-		if err := json.Unmarshal(historyFixture(t, name), &page); err != nil || len(page.Transactions) != len(full) {
-			t.Fatalf("%s: %v", name, err)
-		}
-		for i, entry := range page.Transactions {
-			check(entry.Transaction, full[len(full)-1-i])
+		for i, entry := range page {
+			check(entry, full[len(full)-1-i])
 		}
 	}
 	broken := mixed[0]
 	broken.Metadata.Body = nil
 	if _, err := chain.NodeActivity(ctx, broken, nil, ""); errorCode(err) != "BadResponse" {
 		t.Fatalf("missing body: %v", err)
+	}
+}
+
+func historyPage(t testing.TB, name string) []IDNodeTransaction {
+	t.Helper()
+	var page struct {
+		Transactions []struct {
+			Transaction IDNodeTransaction `json:"transaction"`
+		} `json:"transactions"`
+	}
+	if err := json.Unmarshal(historyFixture(t, name), &page); err != nil {
+		t.Fatal(err)
+	}
+	rows := make([]IDNodeTransaction, len(page.Transactions))
+	for i, entry := range page.Transactions {
+		rows[i] = entry.Transaction
+	}
+	return rows
+}
+
+func TestHistoryRejectsMalformedViewFields(t *testing.T) {
+	chain := idChain(t, testSDK(t), "iceroot-devnet", idGenesis)
+	row := historyTransaction(t, "sealed")
+	for _, change := range []func(*IDNodeTransaction){
+		func(tx *IDNodeTransaction) { tx.Metadata.Unsigned = "x" },
+		func(tx *IDNodeTransaction) { tx.Metadata.WitnessDigest = strings.Repeat("z", 64) },
+		func(tx *IDNodeTransaction) {
+			tx.Metadata.Body = bytes.Replace(tx.Metadata.Body, []byte("asset_id"), []byte("missing"), 1)
+		},
+		func(tx *IDNodeTransaction) {
+			tx.Metadata.Body = bytes.Replace(tx.Metadata.Body, []byte(`"1000"`), []byte(`"340282366920938463463374607431768211456"`), 1)
+		},
+	} {
+		bad := row
+		change(&bad)
+		if _, err := chain.NodeActivity(t.Context(), bad, nil, ""); errorCode(err) != "BadResponse" {
+			t.Fatalf("malformed history: %v", err)
+		}
 	}
 }

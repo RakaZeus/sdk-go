@@ -6,6 +6,22 @@ import (
 	"strings"
 )
 
+// The API writes amounts as unsigned 128-bit decimal strings. Bound their
+// length before doing arithmetic on a node's distribution.
+func viewUnits(value any) (*big.Int, bool) {
+	text, ok := value.(string)
+	if !ok || len(text) == 0 || len(text) > 39 || (len(text) > 1 && text[0] == '0') ||
+		strings.Trim(text, "0123456789") != "" {
+		return nil, false
+	}
+	n, ok := new(big.Int).SetString(text, 10)
+	return n, ok && n.BitLen() <= 128
+}
+
+func historyHex(text string) bool {
+	return len(text) > 0 && len(text)%2 == 0 && strings.Trim(text, "0123456789abcdef") == ""
+}
+
 // viewActivity translates the API's view form into the operation fields used
 // by describe. Keep amounts as decimal strings and never construct a signed
 // summary (signature count, members or original length) from this view.
@@ -18,35 +34,42 @@ func (t IDNodeTransaction) viewActivity(viewer string) (IDActivity, error) {
 	bad := &Error{Code: "BadResponse", Message: "the node's transaction view could not be read"}
 	var body map[string]any
 	if m.Kind != "transaction" || a.ID == "" || a.Kind == "" || m.Sender == "" || m.Fee == "" ||
-		m.Raw != "" || m.Unsigned == "" || len(m.WitnessDigest) != 64 ||
+		m.Raw != "" || !historyHex(m.Unsigned) || len(m.WitnessDigest) != 64 || !historyHex(m.WitnessDigest) ||
+		(m.CarriedKey != "" && !historyHex(m.CarriedKey)) || (m.WitnessStatus == "full" && m.Size == nil) ||
 		DecodeJSON(m.Body, &body) != nil || body == nil {
 		return IDActivity{}, bad
 	}
 	// The API names assets and keys explicitly. The signed decoder uses
 	// camelCase and groups a swap's two amounts under its offer.
-	body["asset"] = body["asset_id"]
+	switch a.Kind {
+	case "transfer", "burn", "asset-metadata-update", "asset-exit", "time-lock-transfer", "time-lock-claim",
+		"authority-propose", "authority-accept", "authority-cancel", "authority-renounce", "htlc-lock", "htlc-claim", "htlc-refund":
+		id, _ := body["asset_id"].(string)
+		if len(id) != 64 || !historyHex(id) {
+			return IDActivity{}, bad
+		}
+		body["asset"] = id
+	}
 	switch a.Kind {
 	case "transfer", "time-lock-transfer", "asset-create":
 		field := map[string]string{"transfer": "outputs", "time-lock-transfer": "entries", "asset-create": "distribution"}[a.Kind]
 		lines, ok := body[field].([]any)
-		if !ok || (a.Kind != "asset-create" && (len(lines) == 0 || body["asset"] == nil)) {
+		if !ok || (a.Kind != "asset-create" && len(lines) == 0) {
 			return IDActivity{}, bad
 		}
 		var total big.Int
 		for _, line := range lines {
 			entry, _ := line.(map[string]any)
 			recipient, _ := entry["recipient"].(string)
-			amount, _ := entry["amount"].(string)
-			n, ok := new(big.Int).SetString(amount, 10)
-			if !ok || n.Sign() < 0 || recipient == "" {
+			n, ok := viewUnits(entry["amount"])
+			if !ok || recipient == "" {
 				return IDActivity{}, bad
 			}
 			total.Add(&total, n)
 			entry["address"], entry["unlockSlot"] = recipient, entry["unlock_slot"]
 		}
 		if a.Kind == "asset-create" {
-			supply, _ := body["supply"].(string)
-			n, ok := new(big.Int).SetString(supply, 10)
+			n, ok := viewUnits(body["supply"])
 			if !ok || n.Cmp(&total) < 0 {
 				return IDActivity{}, bad
 			}

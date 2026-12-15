@@ -159,6 +159,9 @@ func (r *IDRelay) Raw(ctx context.Context, t *Transport, operation string, args 
 		decoded, answer, callErr = r.exchange(ctx, t, url, operation, args, retried)
 		return answer, callErr
 	})
+	if response.Status == 0 {
+		return nil, nil, err
+	}
 	body = json.RawMessage(response.Body)
 	if retried == nil || *retried || !historyRequired(err) {
 		return decoded, body, err
