@@ -546,3 +546,61 @@ func TestRedirectWithCustomRoundTripper(t *testing.T) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestHistoryFollowsTheCheckedRelayOnFailover(t *testing.T) {
+	ctx := t.Context()
+	options := historyFixture(t, "options.history.relay")
+	unavailable := finFixture(t, "error-node-syncing.answer.json")
+	relay, transport, _ := connectHistory(t,
+		historyExchange{"one.example", "/network/options", false, 200, options},
+		historyExchange{"one.example", "/block", true, 503, unavailable},
+		historyExchange{"two.example", "/network/configuration", false, 200, finFixture(t, "network-configuration.answer.json")},
+		historyExchange{"two.example", "/block", false, 200, historyCapture(t, "7")},
+		historyExchange{"one.example", "/block", true, 503, unavailable},
+		historyExchange{"two.example", "/block", false, 400, historyFixture(t, "error-history-version-required")},
+		historyExchange{"two.example", "/network/options", false, 200, options},
+		historyExchange{"two.example", "/block", true, 200, historyFixture(t, "block.mixed")},
+	)
+	if _, err := relay.Read(ctx, transport, "networkOptions", nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, count := range []int{2, 4} {
+		answer, err := relay.Read(ctx, transport, "block", map[string]any{"block": map[string]int{"index": 2}, "includeRaw": true})
+		var block struct {
+			Block struct{ Transactions []IDNodeTransaction }
+		}
+		if err != nil || json.Unmarshal(answer, &block) != nil || len(block.Block.Transactions) != count {
+			t.Fatalf("expected %d transactions from the second relay: %v", count, err)
+		}
+	}
+}
+
+func TestHistoryRetryDoesNotMultiplyRateLimitRetries(t *testing.T) {
+	ctx := t.Context()
+	refusal := historyExchange{"one.example", "/block", false, 400, historyFixture(t, "error-history-version-required")}
+	limited := historyExchange{"one.example", "/block", false, 429, nil}
+	relay, transport, _ := connectHistory(t, limited, refusal)
+	transport.pause = func(context.Context, time.Duration) error { return nil }
+	_, err := relay.Read(ctx, transport, "block", nil)
+	checkHistoryRefusal(t, err, "history_version_required")
+	limited.version = true
+	relay, transport, _ = connectHistory(t, refusal,
+		historyExchange{"one.example", "/network/options", false, 200, historyFixture(t, "options.history.relay")}, limited)
+	if _, err = relay.Read(ctx, transport, "block", nil); errorCode(err) != "RateLimited" {
+		t.Fatalf("rate-limited retry: %v", err)
+	}
+}
+
+func TestOnlyTheExactHistoryRefusalRefreshesOptions(t *testing.T) {
+	required := string(historyFixture(t, "error-history-version-required"))
+	for _, body := range []string{
+		strings.Replace(required, `"history_version"`, `"include_raw"`, 1),
+		strings.NewReplacer("1000", "1001", "invalid_request", "network_mismatch").Replace(required),
+		strings.Replace(required, "history_version_required", "bad_flag", 1),
+	} {
+		relay, transport, _ := connectHistory(t, historyExchange{"one.example", "/block", false, 400, []byte(body)})
+		if _, err := relay.Read(t.Context(), transport, "block", nil); errorCode(err) != "Node" {
+			t.Fatalf("unrelated refusal: %v", err)
+		}
+	}
+}

@@ -179,6 +179,14 @@ func (t *Transport) Send(ctx context.Context, request NodeRequest) (NodeResponse
 // is set, it is asked before a relay is used; a relay it refuses is unavailable for the request, as
 // one that cannot be reached, and the next is tried. The outcome is then the last relay's error.
 func (t *Transport) sendFrom(ctx context.Context, request NodeRequest, gate func(context.Context, string) error) (NodeResponse, string, error) {
+	return t.tryRelays(ctx, gate, func(url string) (NodeResponse, error) {
+		return t.attempt(ctx, url, request)
+	})
+}
+
+// tryRelays runs exchange only after the relay has passed the chain check.
+// A session-dependent request must be prepared for the URL actually tried.
+func (t *Transport) tryRelays(ctx context.Context, gate func(context.Context, string) error, exchange func(string) (NodeResponse, error)) (NodeResponse, string, error) {
 	var last error
 	var answer *NodeResponse
 	var answerFrom string
@@ -192,9 +200,9 @@ func (t *Transport) sendFrom(ctx context.Context, request NodeRequest, gate func
 				continue
 			}
 		}
-		response, err := t.attempt(ctx, relay, request)
-		if err == nil && serverError(response) {
-			last, answer, answerFrom = nil, &response, relay
+		response, err := exchange(relay)
+		if serverError(response) {
+			last, answer, answerFrom = err, &response, relay
 			continue
 		}
 		if code := errorCode(err); err == nil || (code != "NodeUnavailable" && code != "RateLimited") {
@@ -203,7 +211,7 @@ func (t *Transport) sendFrom(ctx context.Context, request NodeRequest, gate func
 		last, answer = err, nil
 	}
 	if answer != nil {
-		return *answer, answerFrom, nil
+		return *answer, answerFrom, last
 	}
 	return NodeResponse{}, "", last
 }
@@ -218,6 +226,12 @@ func serverError(response NodeResponse) bool {
 // or returns RateLimited when the core says not to wait: the relay's retries are spent, or it asked
 // for longer than the core's longest wait.
 func (t *Transport) attempt(ctx context.Context, relay string, request NodeRequest) (NodeResponse, error) {
+	return t.attemptRead(ctx, relay, request, nil)
+}
+
+// A history refresh and its retry share the original read's retry allowance.
+// Other calls retain the transport's normal rate-limit policy.
+func (t *Transport) attemptRead(ctx context.Context, relay string, request NodeRequest, retried *bool) (NodeResponse, error) {
 	for attempt := uint32(0); ; attempt++ {
 		if err := t.throttle(ctx); err != nil {
 			return NodeResponse{}, err
@@ -239,9 +253,12 @@ func (t *Transport) attempt(ctx context.Context, relay string, request NodeReque
 		if err = t.sdk.call(ctx, "backoffDelay", args, &delay); err != nil {
 			return NodeResponse{}, err
 		}
-		if delay == nil || *delay > t.limits.MaxRetryAfterMs {
+		if delay == nil || *delay > t.limits.MaxRetryAfterMs || (retried != nil && *retried) {
 			details, _ := json.Marshal(map[string]any{"retryAfterSeconds": seconds})
 			return NodeResponse{}, &Error{Code: "RateLimited", Message: "rate limited by the node", Details: details}
+		}
+		if retried != nil {
+			*retried = true
 		}
 		if err = t.pause(ctx, time.Duration(*delay)*time.Millisecond); err != nil {
 			return NodeResponse{}, err

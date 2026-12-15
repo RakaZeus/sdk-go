@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"strconv"
 	"sync"
 )
@@ -25,7 +26,7 @@ import (
 //   - accountLocks {address, role?, kind?, page?} and lock {lockId}: the open locks (see
 //     IDRelay.AccountLocks), and a lock's state, secret and expiry;
 //   - asset {assetId}, assetList {creator?, symbol?, page?}, assetExits {assetId, page?};
-//   - networkStatus, networkFees, block, blockTransaction (includeRaw), mempoolTransaction.
+//   - networkStatus, networkFees, networkOptions, block, blockTransaction (includeRaw, historyVersion), mempoolTransaction.
 type IDRelay struct {
 	// Configuration is the relay's /network/configuration answer as the relay sent it. Pass it as
 	// IDDraftOptions.Configuration so that drafts follow the milestone in force.
@@ -140,9 +141,62 @@ func (r *IDRelay) Release(ctx context.Context) error {
 }
 
 // Raw prepares operation (see IDRelay), sends it through t and returns the answer's body as the
-// relay sent it, with the decoded answer. A node's refusal is an *Error with the code Node, its
-// own code in the details.
+// relay sent it, with the decoded answer. A node's refusal is an *Error with the code Node and
+// its code, refusal and field in Details.
+//
+// Reading networkOptions enables history v1 on that relay if advertised. block and
+// blockTransaction accept historyVersion (or history_version) as the number 1, but
+// never send it without that advertisement. A history_version_required refusal
+// refreshes options on the same relay and allows one retry if it advertises v1.
 func (r *IDRelay) Raw(ctx context.Context, t *Transport, operation string, args any) (decoded, body json.RawMessage, err error) {
+	var retried *bool
+	if operation == "block" || operation == "blockTransaction" {
+		retried = new(bool)
+	}
+	response, url, err := t.tryRelays(ctx, r.gate(t), func(url string) (NodeResponse, error) {
+		var answer NodeResponse
+		var callErr error
+		decoded, answer, callErr = r.exchange(ctx, t, url, operation, args, retried)
+		return answer, callErr
+	})
+	body = json.RawMessage(response.Body)
+	if retried == nil || *retried || !historyRequired(err) {
+		return decoded, body, err
+	}
+	*retried = true
+	options, refresh, refreshErr := r.exchange(ctx, t, url, "networkOptions", nil, retried)
+	if refreshErr != nil {
+		return nil, json.RawMessage(refresh.Body), refreshErr
+	}
+	var advertised struct {
+		Versions []int `json:"history_versions"`
+	}
+	if json.Unmarshal(options, &advertised) != nil || !slices.Contains(advertised.Versions, 1) {
+		return nil, body, err
+	}
+	decoded, response, err = r.exchange(ctx, t, url, operation, args, retried)
+	return decoded, json.RawMessage(response.Body), err
+}
+
+func historyRequired(err error) bool {
+	node, ok := err.(*Error)
+	if !ok || node.Code != "Node" {
+		return false
+	}
+	var details struct {
+		Status, Code   int
+		Refusal, Field string
+	}
+	return json.Unmarshal(node.Details, &details) == nil && details.Status == 400 && details.Code == 1000 &&
+		details.Refusal == "history_version_required" && details.Field == "history_version"
+}
+
+// exchange uses the checked session for this URL. Decoding networkOptions and
+// unknown_field updates only that session's in-memory history version.
+func (r *IDRelay) exchange(ctx context.Context, t *Transport, url, operation string, args any, retried *bool) (json.RawMessage, NodeResponse, error) {
+	r.mu.Lock()
+	session := r.checked[url]
+	r.mu.Unlock()
 	if args == nil {
 		args = map[string]any{}
 	}
@@ -150,22 +204,23 @@ func (r *IDRelay) Raw(ctx context.Context, t *Transport, operation string, args 
 		Handle  uint32      `json:"handle"`
 		Request NodeRequest `json:"request"`
 	}
-	if err = r.sdk.call(ctx, "idRelayPrepare", map[string]any{"relay": r.handle, "operation": operation, "args": args}, &call); err != nil {
-		return nil, nil, err
+	if err := r.sdk.call(ctx, "idRelayPrepare", map[string]any{"relay": session, "operation": operation, "args": args}, &call); err != nil {
+		return nil, NodeResponse{}, err
 	}
 	defer func() {
 		_ = r.sdk.call(context.Background(), "idCallRelease", map[string]any{"call": call.Handle}, nil)
 	}()
-	response, _, err := t.sendFrom(ctx, call.Request, r.gate(t))
+	response, err := t.attemptRead(ctx, url, call.Request, retried)
 	if err != nil {
-		return nil, nil, err
+		return nil, NodeResponse{}, err
 	}
 	headers := response.Headers
 	if headers == nil {
 		headers = [][2]string{}
 	}
+	var decoded json.RawMessage
 	err = r.sdk.call(ctx, "idCallDecode", map[string]any{"call": call.Handle, "status": response.Status, "headers": headers, "body": response.Body}, &decoded)
-	return decoded, json.RawMessage(response.Body), err
+	return decoded, response, err
 }
 
 // Read prepares operation (see IDRelay), sends it through t and returns the decoded answer.

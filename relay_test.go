@@ -1,8 +1,10 @@
 package iceroot
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -148,4 +150,104 @@ func TestIDLockRefundWaitsForFinalExpiry(t *testing.T) {
 func withFinal(lock IDLock, final *bool) IDLock {
 	lock.ExpiryFinal = final
 	return lock
+}
+
+func TestHistoryUnconfiguredRequestBytes(t *testing.T) {
+	ctx := t.Context()
+	id, rows := historyBlock(t, "sealed")
+	relay, transport, replay := connectHistory(t,
+		historyExchange{"one.example", "/network/options", false, 200, historyCapture(t, "1")},
+		historyExchange{"one.example", "/block", false, 200, historyCapture(t, "7")},
+		historyExchange{"one.example", "/block/transaction", false, 200, historyCapture(t, "8")},
+	)
+	if _, err := relay.Read(ctx, transport, "networkOptions", nil); err != nil {
+		t.Fatal(err)
+	}
+	args := map[string]any{"block": map[string]int{"index": 2}, "includeRaw": true, "historyVersion": 1}
+	_, body, err := relay.Raw(ctx, transport, "block", args)
+	if err != nil || !bytes.Equal(body, historyCapture(t, "7")) {
+		t.Fatalf("original block: %v", err)
+	}
+	got, err := relay.Read(ctx, transport, "blockTransaction", historyQuery(id, rows[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, err := ParseNodeTransaction(got)
+	if err != nil || row.Metadata.Raw == "" || row.Metadata.WitnessStatus != "" {
+		t.Fatalf("original transaction: %v", err)
+	}
+	const network = `"network_identifier":{"blockchain":"iceroot","network":"iceroot-devnet"}`
+	want := []string{
+		`{` + network + `}`,
+		`{` + network + `,"block_identifier":{"index":2},"include_raw":true}`,
+		`{` + network + `,"block_identifier":{"index":2,"hash":"` + id.Hash + `"},"transaction_identifier":{"hash":"` + rows[0].TransactionIdentifier.Hash + `"},"include_raw":true}`,
+	}
+	if !slices.Equal(replay.bodies[1:], want) {
+		t.Fatalf("wire changed: %s", replay.bodies)
+	}
+}
+
+func TestHistoryRefreshAndDowngrade(t *testing.T) {
+	ctx := t.Context()
+	id, rows := historyBlock(t, "sealed")
+	relay, transport, _ := connectHistory(t,
+		historyExchange{"one.example", "/block", false, 400, historyFixture(t, "error-history-version-required")},
+		historyExchange{"one.example", "/network/options", false, 200, historyFixture(t, "options.history.relay")},
+		historyExchange{"one.example", "/block", true, 200, historyFixture(t, "block.sealed")},
+		historyExchange{"one.example", "/block/transaction", true, 200, historyFixture(t, "block-transaction.sealed")},
+		historyExchange{"one.example", "/mempool/transaction", false, 200, finFixture(t, "mempool-transaction.answer.json")},
+		historyExchange{"one.example", "/block", true, 400, historyCapture(t, "16")},
+		historyExchange{"one.example", "/block", false, 200, historyCapture(t, "7")},
+	)
+	args := map[string]any{"block": map[string]int{"index": 2}, "includeRaw": true}
+	decoded, raw, err := relay.Raw(ctx, transport, "block", args)
+	if err != nil || !bytes.Equal(raw, historyFixture(t, "block.sealed")) || !bytes.Contains(decoded, []byte(`"witness_status":"sealed"`)) || len(args) != 2 {
+		t.Fatalf("block: %v", err)
+	}
+	query := historyQuery(id, rows[0])
+	query["history_version"] = 1
+	decoded, err = relay.Read(ctx, transport, "blockTransaction", query)
+	row, parseErr := ParseNodeTransaction(decoded)
+	if err != nil || parseErr != nil || row.Metadata.WitnessStatus != "sealed" || row.Metadata.Raw != "" {
+		t.Fatalf("lookup: %v %v", err, parseErr)
+	}
+	if _, err := relay.Read(ctx, transport, "mempoolTransaction", map[string]any{"transaction": finTx, "historyVersion": 1}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = relay.Read(ctx, transport, "block", args)
+	checkHistoryRefusal(t, err, "unknown_field")
+	if _, err = relay.Read(ctx, transport, "block", args); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkHistoryRefusal(t testing.TB, err error, want string) {
+	t.Helper()
+	e, ok := err.(*Error)
+	var d struct {
+		Status, Code   int
+		Field, Refusal string
+	}
+	if !ok || e.Code != "Node" || json.Unmarshal(e.Details, &d) != nil || d.Status != 400 || d.Code != 1000 ||
+		d.Field != "history_version" || d.Refusal != want {
+		t.Fatalf("missing %s details: %+v", want, err)
+	}
+}
+
+func TestHistoryRefusalIsBounded(t *testing.T) {
+	refusal := historyExchange{"one.example", "/block", false, 400, historyFixture(t, "error-history-version-required")}
+	options := historyExchange{"one.example", "/network/options", false, 200, historyFixture(t, "options.history.relay")}
+	retry := refusal
+	retry.version = true
+	for _, supported := range []bool{true, false} {
+		steps := []historyExchange{refusal, options}
+		if supported {
+			steps = append(steps, retry)
+		} else {
+			steps[1].body = historyFixture(t, "options.unconfigured.relay")
+		}
+		relay, transport, _ := connectHistory(t, steps...)
+		_, err := relay.Read(t.Context(), transport, "block", nil)
+		checkHistoryRefusal(t, err, "history_version_required")
+	}
 }
