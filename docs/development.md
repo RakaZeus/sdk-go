@@ -55,6 +55,13 @@ proofs of possession are hedged, so those tests compare ids of the unsigned byte
 signatures rather than compare signed bytes, except where the vectors are replayed with zero
 randomness.
 
+The [history v1 fixtures](../testdata/v2/sealed-v1/) are a byte-for-byte copy of the
+[Core responses](https://github.com/iceroot-network/heartwood-core/tree/f41393038ce1aaa5bf06aeed356a1814aa1f1cc0/vectors/sealed-v1).
+Run `(cd testdata/v2/sealed-v1 && sha256sum -c SHA256SUMS)` to verify the copy.
+The differential check compares the native and WebAssembly finality requests and
+transitions for a sealed transaction. The TypeScript check compares activity,
+witness fields and optional sizes for a sealed send and the mixed search page.
+
 The module's transaction dispatch is `internal/wasm/id_transactions.rs` and its patch to the Rust
 revision, `internal/wasm/transactions.patch`; the patch also adds the `iceroot-sdk-id` dependency
 to the FFI crate (and `Cargo.lock`) for the asset release's rules.

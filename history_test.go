@@ -53,3 +53,47 @@ func TestHistoryRowFromTheNodesAnswer(t *testing.T) {
 		t.Fatalf("a malformed answer: %v", err)
 	}
 }
+
+func historyFixture(t testing.TB, name string) []byte {
+	t.Helper()
+	return finFixture(t, "sealed-v1/"+name+".json")
+}
+
+func historyTransaction(t testing.TB, name string) IDNodeTransaction {
+	t.Helper()
+	tx, err := ParseNodeTransaction(historyFixture(t, "block-transaction."+name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tx
+}
+
+func TestSealedHistoryNeverDecodesOrVerifiesSignedBytes(t *testing.T) {
+	ctx := t.Context()
+	chain := idChain(t, testSDK(t), "iceroot-devnet", idGenesis)
+	full := historyTransaction(t, "full-negotiated")
+	summary, err := chain.DecodeNodeTransaction(ctx, full, nil)
+	if err != nil || full.Metadata.WitnessStatus != "full" || summary.ID != full.TransactionIdentifier.Hash {
+		t.Fatalf("full transaction %s: %v", summary.ID, err)
+	}
+	sealed := historyTransaction(t, "sealed")
+	m := sealed.Metadata
+	if m.WitnessStatus != "sealed" || m.Raw != "" || m.Size == nil || *m.Size != summary.Length ||
+		m.Unsigned == "" || m.Unsigned != full.Metadata.Unsigned || m.WitnessDigest == "" ||
+		m.WitnessDigest != full.Metadata.WitnessDigest || m.CarriedKey == "" || m.CarriedKey != full.Metadata.CarriedKey {
+		t.Fatal("the first send lost history fields")
+	}
+	unknown := historyTransaction(t, "sealed-unknown-size")
+	if unknown.Metadata.Size != nil || unknown.Metadata.CarriedKey != "" {
+		t.Fatal("unexpected size or carried key on a later send")
+	}
+	for _, raw := range []string{"", m.Unsigned, full.Metadata.Raw} {
+		sealed.Metadata.Raw = raw
+		if _, err := chain.DecodeNodeTransaction(ctx, sealed, nil); errorCode(err) != "SealedTransaction" {
+			t.Fatalf("decode: %v", err)
+		}
+		if err := chain.VerifyNodeTransaction(ctx, sealed, nil); errorCode(err) != "SealedTransaction" {
+			t.Fatalf("verify: %v", err)
+		}
+	}
+}

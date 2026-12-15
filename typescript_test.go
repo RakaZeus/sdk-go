@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
+	"reflect"
 	"testing"
 )
 
@@ -47,28 +48,48 @@ func TestTypeScriptParity(t *testing.T) {
 	scanner := bufio.NewScanner(out)
 	scanner.Buffer(make([]byte, 4096), 1<<20)
 	counts := map[string]int{}
+	views := append([]IDNodeTransaction{historyTransaction(t, "sealed")}, historyPage(t, "search.mixed")...)
 	for scanner.Scan() {
 		var c struct {
-			Kind       string
-			Phrase     string
-			Passphrase string
-			Message    string
-			Address    string
-			PublicKey  string
-			Path       string
-			Account    uint32
-			Index      uint32
-			Seed       string
-			Origin     string
-			Nonce      string
-			IssuedAt   int64
-			ExpiresAt  int64
-			Signed     MessageSignature
+			Kind          string
+			Phrase        string
+			Passphrase    string
+			Message       string
+			Address       string
+			PublicKey     string
+			Path          string
+			Account       uint32
+			Index         uint32
+			Seed          string
+			Origin        string
+			Nonce         string
+			IssuedAt      int64
+			ExpiresAt     int64
+			Signed        MessageSignature
+			Activity      IDActivity
+			Size          *int
+			WitnessStatus string
+			WitnessDigest string
+			CarriedKey    string
 		}
 		if err = json.Unmarshal(scanner.Bytes(), &c); err != nil {
 			t.Fatal(err)
 		}
 		switch c.Kind {
+		case "activity":
+			if counts[c.Kind] >= len(views) {
+				t.Fatal("unexpected activity")
+			}
+			view := views[counts[c.Kind]]
+			m := view.Metadata
+			if !reflect.DeepEqual(m.Size, c.Size) || m.WitnessStatus != c.WitnessStatus ||
+				m.WitnessDigest != c.WitnessDigest || m.CarriedKey != c.CarriedKey {
+				t.Fatalf("history fields differ for %s", c.Activity.ID)
+			}
+			got, err := chain.NodeActivity(ctx, view, nil, "")
+			if err != nil || !reflect.DeepEqual(got, c.Activity) {
+				t.Fatalf("activity: Go %+v (%v), TypeScript %+v", got, err, c.Activity)
+			}
 		case "phrase":
 			a, err := s.IDAccountFromPhrase(ctx, chain, c.Phrase, AccountOptions{Account: c.Account, Index: c.Index, Passphrase: c.Passphrase})
 			if err != nil {
@@ -112,6 +133,10 @@ func TestTypeScriptParity(t *testing.T) {
 	if err = scanner.Err(); err != nil {
 		t.Fatal(err)
 	}
+	if counts["activity"] != 5 {
+		t.Fatalf("expected five history rows, got %d", counts["activity"])
+	}
+	t.Log("sealed transfer and mixed page match TypeScript")
 	if counts["phrase"] != 200 || counts["signature"] != 200 || counts["signin"] != 200 {
 		t.Fatalf("expected 200 cases of each kind, got %v", counts)
 	}

@@ -3,6 +3,7 @@ package iceroot
 import (
 	"encoding/json"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -65,5 +66,33 @@ func TestHistoryPageOfAValidatorHoldsBlockLevelEntries(t *testing.T) {
 	}
 	if blocks < 10 || transactions == 0 {
 		t.Fatalf("%d block-level entries, %d transactions", blocks, transactions)
+	}
+}
+
+func historyBlock(t testing.TB, name string) (BlockIdentifier, []IDNodeTransaction) {
+	t.Helper()
+	var answer struct {
+		Block struct {
+			Identifier   BlockIdentifier     `json:"block_identifier"`
+			Transactions []IDNodeTransaction `json:"transactions"`
+		} `json:"block"`
+	}
+	if err := json.Unmarshal(historyFixture(t, "block."+name), &answer); err != nil {
+		t.Fatal(err)
+	}
+	return answer.Block.Identifier, answer.Block.Transactions
+}
+
+func TestSealedBlockPreservesCredits(t *testing.T) {
+	id, rows := historyBlock(t, "sealed")
+	_, full := historyBlock(t, "full-negotiated")
+	if len(rows) != 2 || len(full) != 2 || !rows[1].IsBlockLevel() ||
+		rows[1].TransactionIdentifier.Hash != id.Hash || rows[1].Metadata.WitnessStatus != "" ||
+		len(rows[1].Operations) == 0 || !reflect.DeepEqual(rows[1], full[1]) {
+		t.Fatal("the block credit changed")
+	}
+	var chain *IDChain
+	if _, err := chain.NodeActivity(t.Context(), rows[1], nil, ""); errorCode(err) != "InvalidArgument" {
+		t.Fatalf("block credit read as a transaction: %v", err)
 	}
 }
