@@ -1,6 +1,7 @@
 package iceroot
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -424,5 +425,69 @@ func TestWaitFinalHoldsAFailoverRelayToTheChain(t *testing.T) {
 	}
 	if got := second.asked(); !slices.Equal(got, []string{"/network/configuration", "/block/transaction"}) {
 		t.Fatalf("the second relay was asked %v", got)
+	}
+}
+
+func TestWaitFinalRequiresTheSealedRowsOwnFinality(t *testing.T) {
+	ctx := t.Context()
+	id, rows := historyBlock(t, "mixed")
+	relayID, sends := historyBlock(t, "sealed")
+	config := finFixture(t, "network-configuration.answer.json")
+	required := historyFixture(t, "error-history-version-required")
+	final := historyFixture(t, "block-transaction.sealed-unknown-size")
+	for _, tc := range []struct {
+		name                  string
+		block                 BlockIdentifier
+		tx                    IDNodeTransaction
+		status                int
+		answer                []byte
+		wantFinal             bool
+		reason, code, refusal string
+	}{
+		{"final", id, rows[1], 200, final, true, "", "", ""},
+		{"missing flag", relayID, sends[0], 200, historyFixture(t, "block-transaction.sealed"), false, FinalityNotEnforced, "", ""},
+		{"wrong id", id, rows[0], 200, final, false, "", "BadResponse", ""},
+		{"wrong shape", id, rows[1], 200, historyFixture(t, "block.mixed"), false, "", "BadResponse", ""},
+		{"still required", id, rows[1], 400, required, false, "", "Node", "history_version_required"},
+		{"downgrade", id, rows[1], 400, historyFixture(t, "error-unknown-field"), false, "", "Node", "unknown_field"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chain, tr, _ := newHistoryReplay(t,
+				historyExchange{"one.example", "/network/configuration", false, 200, config},
+				historyExchange{"one.example", "/block/transaction", false, 400, required},
+				historyExchange{"one.example", "/network/options", false, 200, historyFixture(t, "options.history.relay")},
+				historyExchange{"one.example", "/block/transaction", true, tc.status, tc.answer},
+			)
+			var sleeps finSleeps
+			result, err := chain.WaitFinal(ctx, tr, tc.tx.TransactionIdentifier.Hash, FinalityWaitOptions{Block: &tc.block, Sleep: sleeps.sleep})
+			if errorCode(err) != tc.code || result.Final != tc.wantFinal || result.Reason != tc.reason || len(sleeps.asked) != 2 {
+				t.Fatalf("result %+v, error %v, pauses %v", result, err, sleeps.asked)
+			}
+			if tc.refusal != "" {
+				checkHistoryRefusal(t, err, tc.refusal)
+			}
+		})
+	}
+}
+
+func TestWaitFinalNegotiatesWithTheRefusingRelayOnly(t *testing.T) {
+	block, rows := historyBlock(t, "mixed")
+	config := finFixture(t, "network-configuration.answer.json")
+	final := historyFixture(t, "block-transaction.sealed-unknown-size")
+	pending := bytes.Replace(final, []byte(`"finalized": true`), []byte(`"finalized": false`), 1)
+	chain, tr, _ := newHistoryReplay(t,
+		historyExchange{"one.example", "/network/configuration", false, 200, config},
+		historyExchange{"one.example", "/block/transaction", false, 503, finFixture(t, "error-node-syncing.answer.json")},
+		historyExchange{"two.example", "/network/configuration", false, 200, config},
+		historyExchange{"two.example", "/block/transaction", false, 400, historyFixture(t, "error-history-version-required")},
+		historyExchange{"two.example", "/network/options", false, 200, historyFixture(t, "options.history.relay")},
+		historyExchange{"two.example", "/block/transaction", true, 200, pending},
+		historyExchange{"one.example", "/network/status", false, 200, finFixture(t, "network-status.enforced-two.answer.json")},
+		historyExchange{"one.example", "/block/transaction", false, 503, finFixture(t, "error-node-syncing.answer.json")},
+		historyExchange{"two.example", "/block/transaction", true, 200, final},
+	)
+	result, err := chain.WaitFinal(t.Context(), tr, rows[1].TransactionIdentifier.Hash, FinalityWaitOptions{Block: &block, Interval: -1})
+	if err != nil || !result.Final || result.Block != block {
+		t.Fatalf("result %+v %v", result, err)
 	}
 }
