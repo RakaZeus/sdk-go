@@ -199,10 +199,15 @@ func (s IDTransactionSummary) Activity() (IDActivity, error) {
 // node's own answer.
 func (s IDTransactionSummary) ActivityFor(viewer string) (IDActivity, error) {
 	activity := IDActivity{ID: s.ID, Kind: s.Kind, Sender: s.Sender, Nonce: s.Nonce, Fee: s.Fee, Memo: s.Memo}
+	return activity.describe(s.Operation, viewer)
+}
+
+// describe renders the operation shared by signed transactions and node views.
+func (activity IDActivity) describe(operation json.RawMessage, viewer string) (IDActivity, error) {
 	add := func(line IDActivityLine) { activity.Lines = append(activity.Lines, line) }
 	read := func(target any) error {
-		if err := json.Unmarshal(s.Operation, target); err != nil {
-			return &Error{Code: "BadResponse", Message: "the operation of a " + s.Kind + " could not be read"}
+		if err := json.Unmarshal(operation, target); err != nil {
+			return &Error{Code: "BadResponse", Message: "the operation of a " + activity.Kind + " could not be read"}
 		}
 		return nil
 	}
@@ -212,7 +217,7 @@ func (s IDTransactionSummary) ActivityFor(viewer string) (IDActivity, error) {
 		}
 		return asset
 	}
-	switch s.Kind {
+	switch activity.Kind {
 	case "transfer":
 		var op struct {
 			Asset   string        `json:"asset"`
@@ -360,7 +365,7 @@ func (s IDTransactionSummary) ActivityFor(viewer string) (IDActivity, error) {
 		for _, out := range op.Distribution {
 			add(IDActivityLine{Role: "recipient", Address: out.Address, Amount: out.Amount})
 		}
-		add(IDActivityLine{Role: "creator", Address: s.Sender, Amount: op.Remainder})
+		add(IDActivityLine{Role: "creator", Address: activity.Sender, Amount: op.Remainder})
 		if op.Metadata != nil {
 			add(IDActivityLine{Role: "metadata", Note: op.Metadata.URI})
 		}
@@ -397,7 +402,7 @@ func (s IDTransactionSummary) ActivityFor(viewer string) (IDActivity, error) {
 		}
 		activity.Label = map[string]string{
 			"authority-accept": "accept asset authority", "authority-cancel": "cancel authority proposal", "authority-renounce": "renounce asset authority",
-		}[s.Kind]
+		}[activity.Kind]
 		add(IDActivityLine{Role: "asset", Asset: op.Asset})
 	case "asset-exit":
 		var op struct {
@@ -408,7 +413,7 @@ func (s IDTransactionSummary) ActivityFor(viewer string) (IDActivity, error) {
 			return activity, err
 		}
 		activity.Label = "exit asset to another chain"
-		add(IDActivityLine{Role: "exited", Asset: op.Asset, Amount: op.Amount, Note: s.Memo})
+		add(IDActivityLine{Role: "exited", Asset: op.Asset, Amount: op.Amount, Note: activity.Memo})
 	case "time-lock-transfer":
 		var op struct {
 			Asset   string `json:"asset"`
@@ -484,11 +489,11 @@ func (s IDTransactionSummary) ActivityFor(viewer string) (IDActivity, error) {
 			return activity, err
 		}
 		activity.Label = "swap"
-		if viewer != "" && viewer == op.Offer.Maker && viewer != s.Sender {
+		if viewer != "" && viewer == op.Offer.Maker && viewer != activity.Sender {
 			// The maker gave what the offer gives and got what it wants, from the taker (the sender).
 			activity.Label = "swap (offer taken)"
-			add(IDActivityLine{Role: "gave", Address: s.Sender, Asset: op.Offer.Give.Asset, Amount: op.Offer.Give.Amount, Note: "offer " + op.Offer.ID})
-			add(IDActivityLine{Role: "got", Address: s.Sender, Asset: op.Offer.Want.Asset, Amount: op.Offer.Want.Amount})
+			add(IDActivityLine{Role: "gave", Address: activity.Sender, Asset: op.Offer.Give.Asset, Amount: op.Offer.Give.Amount, Note: "offer " + op.Offer.ID})
+			add(IDActivityLine{Role: "got", Address: activity.Sender, Asset: op.Offer.Want.Asset, Amount: op.Offer.Want.Amount})
 			break
 		}
 		// The taker (the sender) receives what the maker gives and pays what the maker wants.
@@ -545,10 +550,18 @@ func (a IDActivity) WithNodeOperations(operations []IDNodeOperation) IDActivity 
 	return out
 }
 
-// NodeActivity is the history row of a node's transaction answer (asked with includeRaw) as viewer
-// (an address, or "" for the sender's side) reads it: the transaction decoded with the chain's own
-// decoder, written as an IDActivity, with the amounts the node lists for lock claims and refunds.
+// NodeActivity reads a node's transaction as viewer (an address, or "" for the
+// sender's side). It decodes full signed bytes when available. Sealed rows and
+// negotiated rows without raw bytes use the node's body and operations for
+// display only. This does not verify the node's description.
 func (c *IDChain) NodeActivity(ctx context.Context, transaction IDNodeTransaction, configuration json.RawMessage, viewer string) (IDActivity, error) {
+	m := transaction.Metadata
+	if !transaction.IsBlockLevel() && (m.WitnessStatus == "sealed" || (m.WitnessStatus == "full" && m.Raw == "")) {
+		if err := ctx.Err(); err != nil {
+			return IDActivity{}, err
+		}
+		return transaction.viewActivity(viewer)
+	}
 	summary, err := c.DecodeNodeTransaction(ctx, transaction, configuration)
 	if err != nil {
 		return IDActivity{}, err

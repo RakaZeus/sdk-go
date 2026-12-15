@@ -1,0 +1,120 @@
+package iceroot
+
+import (
+	"encoding/json"
+	"math/big"
+	"strings"
+)
+
+// viewActivity translates the API's view form into the operation fields used
+// by describe. Keep amounts as decimal strings and never construct a signed
+// summary (signature count, members or original length) from this view.
+func (t IDNodeTransaction) viewActivity(viewer string) (IDActivity, error) {
+	m := t.Metadata
+	a := IDActivity{
+		ID: t.TransactionIdentifier.Hash, Kind: strings.ReplaceAll(strings.ToLower(m.TypeName), "_", "-"),
+		Sender: m.Sender, Nonce: m.Nonce, Fee: m.Fee, Memo: m.Memo,
+	}
+	bad := &Error{Code: "BadResponse", Message: "the node's transaction view could not be read"}
+	var body map[string]any
+	if m.Kind != "transaction" || a.ID == "" || a.Kind == "" || m.Sender == "" || m.Fee == "" ||
+		m.Raw != "" || m.Unsigned == "" || len(m.WitnessDigest) != 64 ||
+		DecodeJSON(m.Body, &body) != nil || body == nil {
+		return IDActivity{}, bad
+	}
+	// The API names assets and keys explicitly. The signed decoder uses
+	// camelCase and groups a swap's two amounts under its offer.
+	body["asset"] = body["asset_id"]
+	switch a.Kind {
+	case "transfer", "time-lock-transfer", "asset-create":
+		field := map[string]string{"transfer": "outputs", "time-lock-transfer": "entries", "asset-create": "distribution"}[a.Kind]
+		lines, ok := body[field].([]any)
+		if !ok || (a.Kind != "asset-create" && (len(lines) == 0 || body["asset"] == nil)) {
+			return IDActivity{}, bad
+		}
+		var total big.Int
+		for _, line := range lines {
+			entry, _ := line.(map[string]any)
+			recipient, _ := entry["recipient"].(string)
+			amount, _ := entry["amount"].(string)
+			n, ok := new(big.Int).SetString(amount, 10)
+			if !ok || n.Sign() < 0 || recipient == "" {
+				return IDActivity{}, bad
+			}
+			total.Add(&total, n)
+			entry["address"], entry["unlockSlot"] = recipient, entry["unlock_slot"]
+		}
+		if a.Kind == "asset-create" {
+			supply, _ := body["supply"].(string)
+			n, ok := new(big.Int).SetString(supply, 10)
+			if !ok || n.Cmp(&total) < 0 {
+				return IDActivity{}, bad
+			}
+			body["creatorRemainder"] = n.Sub(n, &total).String()
+		}
+	case "vote":
+		votes, ok := body["votes"].([]any)
+		if !ok {
+			return IDActivity{}, bad
+		}
+		for _, vote := range votes {
+			entry, ok := vote.(map[string]any)
+			if !ok {
+				return IDActivity{}, bad
+			}
+			entry["basisPoints"] = entry["basis_points"]
+		}
+		body["entries"] = votes
+	case "share-declare":
+		body["shareBasisPoints"], body["intervalDays"] = body["share_basis_points"], body["interval_days"]
+	case "time-lock-claim":
+		body["ids"] = body["lock_ids"]
+	case "htlc-claim", "htlc-refund":
+		body["lockId"] = body["lock_id"]
+	case "htlc-lock":
+		body["hashLock"], body["expiryHeight"] = body["hash_lock"], body["expiry_height"]
+	case "swap":
+		body["offer"] = map[string]any{
+			"id": body["offer_id"], "maker": body["maker"],
+			"give": map[string]any{"asset": body["give_asset"], "amount": body["give_amount"]},
+			"want": map[string]any{"asset": body["want_asset"], "amount": body["want_amount"]},
+		}
+	// Key operations stay full, including on search pages that omit raw bytes.
+	case "second-key-register", "key-rotate", "validator-update":
+		body["keyId"], body["newKeyId"] = body["key_id"], body["key_id"]
+		body["slot"] = "consensus"
+		if body["role"] == json.Number("3") {
+			body["slot"] = "node"
+		}
+	case "validator-register":
+		keys, _ := body["keys"].([]any)
+		for _, key := range keys {
+			entry, _ := key.(map[string]any)
+			switch entry["role"] {
+			case json.Number("2"):
+				body["consensusKeyId"] = entry["key_id"]
+			case json.Number("3"):
+				body["nodeKeyId"] = entry["key_id"]
+			}
+		}
+	case "multisig-register":
+		members, ok := body["members"].([]any)
+		if !ok {
+			return IDActivity{}, bad
+		}
+		for i, member := range members {
+			entry, _ := member.(map[string]any)
+			members[i] = entry["key_id"]
+		}
+		body["memberCount"] = len(members)
+	}
+	operation, err := json.Marshal(body)
+	if err != nil {
+		return IDActivity{}, bad
+	}
+	row, err := a.describe(operation, viewer)
+	if err != nil {
+		return IDActivity{}, err
+	}
+	return row.WithNodeOperations(t.Operations), nil
+}

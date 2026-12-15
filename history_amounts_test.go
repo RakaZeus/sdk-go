@@ -2,6 +2,8 @@ package iceroot
 
 import (
 	"encoding/hex"
+	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -157,5 +159,52 @@ func TestSwapRowReadsFromBothSides(t *testing.T) {
 	}
 	if plain, _ := read.Activity(); !hasLine(plain, "received", maker.Address, asset, "500") {
 		t.Fatalf("Activity is the sender's row: %+v", plain)
+	}
+}
+
+func TestNegotiatedActivityMatchesSignedTransactions(t *testing.T) {
+	ctx := t.Context()
+	chain := idChain(t, testSDK(t), "iceroot-devnet", idGenesis)
+	check := func(view, signed IDNodeTransaction) {
+		t.Helper()
+		want, err := chain.NodeActivity(ctx, signed, nil, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := chain.NodeActivity(ctx, view, nil, "")
+		if err != nil || !reflect.DeepEqual(got, want) || !reflect.DeepEqual(view.Operations, signed.Operations) {
+			t.Fatalf("position %v: %+v, want %+v (%v)", view.Metadata.Position, got, want, err)
+		}
+	}
+	check(historyTransaction(t, "sealed"), historyTransaction(t, "full-negotiated"))
+	_, full := historyBlock(t, "mixed-full")
+	_, mixed := historyBlock(t, "mixed")
+	if len(mixed) != 4 || len(full) != len(mixed) {
+		t.Fatal("incomplete mixed block")
+	}
+	for i, view := range mixed {
+		if (view.Metadata.WitnessStatus == "full") != (i == 2) ||
+			(view.Metadata.Size == nil) != (i == 1 || i == 3) || view.Metadata.Finalized == nil || !*view.Metadata.Finalized {
+			t.Fatalf("status, size or finality at position %d", i)
+		}
+		check(view, full[i])
+	}
+	for _, name := range []string{"search.mixed", "search.full-negotiated"} {
+		var page struct {
+			Transactions []struct {
+				Transaction IDNodeTransaction `json:"transaction"`
+			} `json:"transactions"`
+		}
+		if err := json.Unmarshal(historyFixture(t, name), &page); err != nil || len(page.Transactions) != len(full) {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for i, entry := range page.Transactions {
+			check(entry.Transaction, full[len(full)-1-i])
+		}
+	}
+	broken := mixed[0]
+	broken.Metadata.Body = nil
+	if _, err := chain.NodeActivity(ctx, broken, nil, ""); errorCode(err) != "BadResponse" {
+		t.Fatalf("missing body: %v", err)
 	}
 }
