@@ -28,8 +28,9 @@ import (
 //   - asset {assetId}, assetList {creator?, symbol?, page?}, assetExits {assetId, page?};
 //   - networkStatus, networkFees, networkOptions, block, blockTransaction (includeRaw, historyVersion), mempoolTransaction.
 type IDRelay struct {
-	// Configuration is the relay's /network/configuration answer as the relay sent it. Pass it as
-	// IDDraftOptions.Configuration so that drafts follow the milestone in force.
+	// Configuration is the relay's /network/configuration answer as read when ConnectRelay opened
+	// the relay. DraftOptions and TimeLockWindow read /network/configuration fresh on each call
+	// so that drafts and time locks follow any milestone that begins after the connection.
 	Configuration json.RawMessage
 	chain         *IDChain
 	sdk           *SDK
@@ -96,10 +97,18 @@ func (c *IDChain) checkRelay(ctx context.Context, t *Transport, url string) (uin
 	return started.Handle, json.RawMessage(response.Body), nil
 }
 
+func relayReleased() error {
+	return &Error{Code: "InvalidArgument", Message: "relay is released"}
+}
+
 // gate holds a relay a request fails over to to the chain, once: it is the gate of Transport.sendFrom.
 func (r *IDRelay) gate(t *Transport) func(context.Context, string) error {
 	return func(ctx context.Context, url string) error {
 		r.mu.Lock()
+		if r.checked == nil {
+			r.mu.Unlock()
+			return relayReleased()
+		}
 		_, known := r.checked[url]
 		r.mu.Unlock()
 		if known {
@@ -110,19 +119,30 @@ func (r *IDRelay) gate(t *Transport) func(context.Context, string) error {
 			return err
 		}
 		r.mu.Lock()
-		defer r.mu.Unlock()
+		if r.checked == nil {
+			r.mu.Unlock()
+			_ = r.sdk.call(context.Background(), "idRelayRelease", map[string]any{"relay": handle}, nil)
+			return relayReleased()
+		}
 		if _, again := r.checked[url]; again {
+			r.mu.Unlock()
 			_ = r.sdk.call(context.Background(), "idRelayRelease", map[string]any{"relay": handle}, nil)
 			return nil
 		}
 		r.checked[url] = handle
+		r.mu.Unlock()
 		return nil
 	}
 }
 
-// Release forgets the relay.
+// Release forgets the relay. Later reads on a released relay fail with InvalidArgument without
+// contacting any relay.
 func (r *IDRelay) Release(ctx context.Context) error {
 	r.mu.Lock()
+	if r.checked == nil {
+		r.mu.Unlock()
+		return nil
+	}
 	handles := []uint32{r.handle}
 	for _, handle := range r.checked {
 		if handle != r.handle {
@@ -198,8 +218,11 @@ func historyRequired(err error) bool {
 // unknown_field updates only that session's in-memory history version.
 func (r *IDRelay) exchange(ctx context.Context, t *Transport, url, operation string, args any, retried *bool) (json.RawMessage, NodeResponse, error) {
 	r.mu.Lock()
-	session := r.checked[url]
+	session, ok := r.checked[url]
 	r.mu.Unlock()
+	if !ok {
+		return nil, NodeResponse{}, relayReleased()
+	}
 	if args == nil {
 		args = map[string]any{}
 	}
@@ -232,15 +255,19 @@ func (r *IDRelay) Read(ctx context.Context, t *Transport, operation string, args
 	return decoded, err
 }
 
-// DraftOptions returns o with the relay's configuration and the fees that judge the next block, so
-// that drafts follow the milestone in force: operations whose switch is off are refused as the
-// node refuses them, and the fee is held to the floor.
+// DraftOptions returns o with the relay's current configuration and the fees that judge the next
+// block, so that drafts follow the milestone in force: operations whose switch is off are
+// refused as the node refuses them, and the fee is held to the floor.
 func (r *IDRelay) DraftOptions(ctx context.Context, t *Transport, o IDDraftOptions) (IDDraftOptions, error) {
+	_, configuration, err := r.Raw(ctx, t, "networkConfiguration", nil)
+	if err != nil {
+		return o, err
+	}
 	_, fees, err := r.Raw(ctx, t, "networkFees", nil)
 	if err != nil {
 		return o, err
 	}
-	o.Configuration, o.NetworkFees = r.Configuration, fees
+	o.Configuration, o.NetworkFees = configuration, fees
 	return o, nil
 }
 
@@ -328,7 +355,7 @@ type IDAccountLocks struct {
 }
 
 // IDLockQuery selects the locks of AccountLocks: an empty Role or Kind selects all. Limit zero
-// asks for the node's default page.
+// asks for the node's default page (100 entries).
 type IDLockQuery struct {
 	Role   string
 	Kind   string
@@ -363,7 +390,11 @@ func (r *IDRelay) AccountLocks(ctx context.Context, t *Transport, address string
 		args["kind"] = q.Kind
 	}
 	if q.Limit != 0 || q.Offset != 0 {
-		args["page"] = map[string]any{"offset": q.Offset, "limit": q.Limit}
+		limit := q.Limit
+		if limit == 0 {
+			limit = 100
+		}
+		args["page"] = map[string]any{"offset": q.Offset, "limit": limit}
 	}
 	raw, err := r.Read(ctx, t, "accountLocks", args)
 	if err != nil {

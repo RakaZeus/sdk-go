@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 var tnStamp = map[string]any{"index": 1, "hash": tnGenesis}
@@ -104,6 +106,70 @@ func TestRelayReadsAndSubmission(t *testing.T) {
 	}
 	if body := e.relay.last("/transaction/submit").Body; !strings.Contains(body, hexOf(signed.Bytes)) {
 		t.Fatal("the transaction's bytes were not sent")
+	}
+}
+
+func TestAccountLocksNextPageWithTheDefaultLimit(t *testing.T) {
+	e := newTNEnv(t)
+	ctx := t.Context()
+	alice, bob := e.account("locks alice"), e.account("locks bob")
+	asset := strings.Repeat("a1", 32)
+	currency := map[string]any{"symbol": "GOLD", "decimals": 6, "metadata": map[string]any{"asset_id": asset}}
+	txHash := strings.Repeat("d4", 32)
+	lockID := func(i int) string { return fmt.Sprintf("%064x", i+1) }
+	makeLocks := func(from, count int) []any {
+		rows := make([]any, count)
+		for i := range count {
+			rows[i] = map[string]any{
+				"lock_id": lockID(from + i), "kind": "time-lock", "role": "recipient", "currency": currency, "amount": "5000000",
+				"sender": alice.Address, "recipient": bob.Address, "claimable_now": true,
+				"state": "open", "created": map[string]any{"transaction_identifier": map[string]any{"hash": txHash}, "height": 1},
+				"unlock_slot": 100, "unlock_time": 600,
+			}
+		}
+		return rows
+	}
+
+	e.relay.set("/account/locks", tnAnswer(map[string]any{
+		"locks": makeLocks(0, 100), "total_count": 150, "next_offset": 100,
+	}))
+	first, err := e.idRelay.AccountLocks(ctx, e.transport, bob.Address, IDLockQuery{Role: LockRoleRecipient})
+	if err != nil {
+		t.Fatalf("first page: %v", err)
+	}
+	if len(first.Locks) != 100 || first.TotalCount != 150 || first.NextOffset == nil || *first.NextOffset != 100 {
+		t.Fatalf("first page = len %d total %d next %v", len(first.Locks), first.TotalCount, first.NextOffset)
+	}
+
+	e.relay.set("/account/locks", tnAnswer(map[string]any{
+		"locks": makeLocks(100, 50), "total_count": 150, "next_offset": nil,
+	}))
+	second, err := e.idRelay.AccountLocks(ctx, e.transport, bob.Address, IDLockQuery{
+		Role: LockRoleRecipient, Offset: *first.NextOffset,
+	})
+	if err != nil {
+		t.Fatalf("second page with Offset=100 and Limit=0: %v", err)
+	}
+	if len(second.Locks) != 50 || second.TotalCount != 150 || second.NextOffset != nil {
+		t.Fatalf("second page = len %d total %d next %v", len(second.Locks), second.TotalCount, second.NextOffset)
+	}
+	if second.Locks[0].LockID != lockID(100) || second.Locks[49].LockID != lockID(149) {
+		t.Fatalf("second page ids %s .. %s", second.Locks[0].LockID, second.Locks[49].LockID)
+	}
+	var asked struct {
+		Offset uint64 `json:"offset"`
+		Limit  uint64 `json:"limit"`
+	}
+	if err := json.Unmarshal([]byte(e.relay.last("/account/locks").Body), &asked); err != nil || asked.Offset != 100 || asked.Limit != 100 {
+		t.Fatalf("second page request body = %s (err=%v), want offset=100 limit=100", e.relay.last("/account/locks").Body, err)
+	}
+
+	// Out-of-range limits and offsets are still rejected.
+	if _, err := e.idRelay.AccountLocks(ctx, e.transport, bob.Address, IDLockQuery{Offset: 100, Limit: 101}); errorCode(err) != "InvalidRequest" {
+		t.Fatalf("limit 101: got %v, want InvalidRequest", err)
+	}
+	if _, err := e.idRelay.AccountLocks(ctx, e.transport, bob.Address, IDLockQuery{Offset: 1_000_001}); errorCode(err) != "InvalidRequest" {
+		t.Fatalf("offset 1000001: got %v, want InvalidRequest", err)
 	}
 }
 
@@ -249,5 +315,67 @@ func TestHistoryRefusalIsBounded(t *testing.T) {
 		relay, transport, _ := connectHistory(t, steps...)
 		_, err := relay.Read(t.Context(), transport, "block", nil)
 		checkHistoryRefusal(t, err, "history_version_required")
+	}
+}
+
+func TestTheRulesFollowAMilestoneThatBeginsAfterTheConnection(t *testing.T) {
+	e := newTNEnvWith(t, func(configuration map[string]any) {
+		milestone := configuration["milestone"].(map[string]any)
+		milestone["seedbed.assets"] = false
+		milestone["activeValidators"] = 21
+	})
+	ctx := t.Context()
+	alice := e.account("milestone change alice")
+
+	const epoch = 1797012000
+	tip := time.Unix(epoch+60*8, 0)
+	var status map[string]any
+	if err := json.Unmarshal(tnFile(t, "network-status.enforced.answer.json"), &status); err != nil {
+		t.Fatal(err)
+	}
+	status["current_block_timestamp"] = tip.UnixMilli()
+	status["metadata"].(map[string]any)["chain_id"] = 17668
+	status["genesis_block_identifier"].(map[string]any)["hash"] = tnGenesis
+	e.relay.set("/network/status", status)
+
+	opts, err := e.idRelay.DraftOptions(ctx, e.transport, IDDraftOptions{})
+	if err != nil {
+		t.Fatalf("initial DraftOptions: %v", err)
+	}
+	if _, err := e.chain.DraftAssetCreate(ctx, alice.Address, 5, IDAssetSpec{
+		Name: "Gold", Symbol: "GLD", Decimals: 6, Supply: "1000000",
+	}, opts); errorCode(err) != "BuildRefused" {
+		t.Fatalf("DraftAssetCreate before milestone: got %v, want BuildRefused", err)
+	}
+	w, err := e.idRelay.TimeLockWindow(ctx, e.transport, tip)
+	if err != nil || w.RoundSlots != 21 || w.EarliestUnlockSlot != 63 {
+		t.Fatalf("TimeLockWindow before milestone: %+v err=%v", w, err)
+	}
+
+	// The milestone activates on the live relay: the existing IDRelay picks up the new rules.
+	e.relay.set("/network/configuration", tnFile(t, "network-configuration.testnet.answer.json"))
+	opts, err = e.idRelay.DraftOptions(ctx, e.transport, IDDraftOptions{})
+	if err != nil {
+		t.Fatalf("DraftOptions after milestone: %v", err)
+	}
+	draft, err := e.chain.DraftAssetCreate(ctx, alice.Address, 5, IDAssetSpec{
+		Name: "Gold", Symbol: "GLD", Decimals: 6, Supply: "1000000",
+	}, opts)
+	if err != nil {
+		t.Fatalf("DraftAssetCreate after milestone: %v", err)
+	}
+	_ = draft.Release(ctx)
+	w, err = e.idRelay.TimeLockWindow(ctx, e.transport, tip)
+	if err != nil || w.RoundSlots != 53 || w.EarliestUnlockSlot != 106 {
+		t.Fatalf("TimeLockWindow after milestone: %+v err=%v", w, err)
+	}
+
+	// A relay that switches chain on a later configuration read is refused as WrongChain.
+	e.relay.set("/network/configuration", testnetConfiguration(t, otherGenesis))
+	if _, err := e.idRelay.DraftOptions(ctx, e.transport, IDDraftOptions{}); errorCode(err) != "WrongChain" {
+		t.Fatalf("DraftOptions on wrong chain: got %v, want WrongChain", err)
+	}
+	if _, err := e.idRelay.TimeLockWindow(ctx, e.transport, tip); errorCode(err) != "WrongChain" {
+		t.Fatalf("TimeLockWindow on wrong chain: got %v, want WrongChain", err)
 	}
 }
