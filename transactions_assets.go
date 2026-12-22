@@ -15,7 +15,8 @@ type IDAssetMetadata struct {
 	ContentHash string `json:"contentHash"`
 }
 
-// IDAssetSpec describes a new native asset. Supply is the whole supply in base units, a decimal
+// IDAssetSpec describes a new native asset. Name must be UTF-8 text; non-UTF-8 bytes are refused
+// with InvalidArgument before encoding. Supply is the whole supply in base units, a decimal
 // string; the creator holds what Distribution does not give to others.
 type IDAssetSpec struct {
 	Name         string           `json:"name"`
@@ -53,8 +54,12 @@ func (c *IDChain) DraftBurnAsset(ctx context.Context, sender string, nonce uint6
 }
 
 // DraftAssetCreate prepares a new native asset whose authority is the sender. The whole supply is
-// credited at the creation. The id of the new asset is the draft's CreatedAsset.
+// credited at the creation. The id of the new asset is the draft's CreatedAsset. A Name that is
+// not UTF-8 text is refused with InvalidArgument before encoding.
 func (c *IDChain) DraftAssetCreate(ctx context.Context, sender string, nonce uint64, spec IDAssetSpec, o IDDraftOptions) (*IDDraft, error) {
+	if err := textField("asset name", spec.Name); err != nil {
+		return nil, err
+	}
 	return c.draft(ctx, "idDraftAssetCreate", sender, nonce, o, map[string]any{"spec": spec})
 }
 
@@ -87,10 +92,14 @@ func (c *IDChain) DraftAuthorityRenounce(ctx context.Context, sender string, non
 }
 
 // DraftAssetExit prepares the exit of amount base units of asset from this chain. The memo of
-// IDDraftOptions names the destination, and an exit without one (or with a memo that shows nothing:
+// IDDraftOptions names the destination; a memo that is not UTF-8 text is refused with
+// InvalidArgument before encoding, and an exit without one (or with a memo that shows nothing:
 // blanks, no-break spaces, zero-width or other invisible characters only) is refused as BuildRefused, problem "exit-needs-memo", before anything is built: the units
 // would be lost. ROOT never exits.
 func (c *IDChain) DraftAssetExit(ctx context.Context, sender string, nonce uint64, asset, amount string, o IDDraftOptions) (*IDDraft, error) {
+	if err := textField("memo", o.Memo); err != nil {
+		return nil, err
+	}
 	if !hasVisibleCharacter(o.Memo) {
 		return nil, buildRefused("an asset exit needs a memo naming its destination; nothing was built", "exit-needs-memo")
 	}

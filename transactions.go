@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"strconv"
+	"unicode/utf8"
 )
 
 // IDRecipient is one transfer output. Amount is a decimal string in the asset's base units.
@@ -26,7 +27,8 @@ type IDFee struct {
 	Amount string `json:"amount,omitempty"`
 }
 
-// IDDraftOptions selects the memo, fee, signing members and current transaction rules. A nil
+// IDDraftOptions selects the memo, fee, signing members and current transaction rules. Memo must
+// be UTF-8 text; non-UTF-8 bytes are refused with InvalidArgument before encoding. A nil
 // fee uses the floor. The default signing member is 0. Configuration and NetworkFees are the
 // same relay's /network/configuration and /network/fees answer bodies. NetworkFees requires a
 // Configuration held to the draft's chain. Without either answer, the builder uses the first milestone's fees and rules.
@@ -157,7 +159,18 @@ func (b *hexBytes) UnmarshalJSON(value []byte) error {
 	return nil
 }
 
+func textField(name, text string) error {
+	if utf8.ValidString(text) {
+		return nil
+	}
+	details, _ := json.Marshal(map[string]string{"field": name})
+	return &Error{Code: "InvalidArgument", Message: "the " + name + " is not UTF-8 text", Details: details}
+}
+
 func (c *IDChain) draft(ctx context.Context, operation, sender string, nonce uint64, o IDDraftOptions, args map[string]any) (*IDDraft, error) {
+	if err := textField("memo", o.Memo); err != nil {
+		return nil, err
+	}
 	options := map[string]any{"memo": o.Memo, "assets": o.Assets}
 	if o.Fee != nil {
 		options["fee"] = o.Fee
