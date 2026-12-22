@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 var tnStamp = map[string]any{"index": 1, "hash": tnGenesis}
@@ -314,5 +315,67 @@ func TestHistoryRefusalIsBounded(t *testing.T) {
 		relay, transport, _ := connectHistory(t, steps...)
 		_, err := relay.Read(t.Context(), transport, "block", nil)
 		checkHistoryRefusal(t, err, "history_version_required")
+	}
+}
+
+func TestTheRulesFollowAMilestoneThatBeginsAfterTheConnection(t *testing.T) {
+	e := newTNEnvWith(t, func(configuration map[string]any) {
+		milestone := configuration["milestone"].(map[string]any)
+		milestone["seedbed.assets"] = false
+		milestone["activeValidators"] = 21
+	})
+	ctx := t.Context()
+	alice := e.account("milestone change alice")
+
+	const epoch = 1797012000
+	tip := time.Unix(epoch+60*8, 0)
+	var status map[string]any
+	if err := json.Unmarshal(tnFile(t, "network-status.enforced.answer.json"), &status); err != nil {
+		t.Fatal(err)
+	}
+	status["current_block_timestamp"] = tip.UnixMilli()
+	status["metadata"].(map[string]any)["chain_id"] = 17668
+	status["genesis_block_identifier"].(map[string]any)["hash"] = tnGenesis
+	e.relay.set("/network/status", status)
+
+	opts, err := e.idRelay.DraftOptions(ctx, e.transport, IDDraftOptions{})
+	if err != nil {
+		t.Fatalf("initial DraftOptions: %v", err)
+	}
+	if _, err := e.chain.DraftAssetCreate(ctx, alice.Address, 5, IDAssetSpec{
+		Name: "Gold", Symbol: "GLD", Decimals: 6, Supply: "1000000",
+	}, opts); errorCode(err) != "BuildRefused" {
+		t.Fatalf("DraftAssetCreate before milestone: got %v, want BuildRefused", err)
+	}
+	w, err := e.idRelay.TimeLockWindow(ctx, e.transport, tip)
+	if err != nil || w.RoundSlots != 21 || w.EarliestUnlockSlot != 63 {
+		t.Fatalf("TimeLockWindow before milestone: %+v err=%v", w, err)
+	}
+
+	// The milestone activates on the live relay: the existing IDRelay picks up the new rules.
+	e.relay.set("/network/configuration", tnFile(t, "network-configuration.testnet.answer.json"))
+	opts, err = e.idRelay.DraftOptions(ctx, e.transport, IDDraftOptions{})
+	if err != nil {
+		t.Fatalf("DraftOptions after milestone: %v", err)
+	}
+	draft, err := e.chain.DraftAssetCreate(ctx, alice.Address, 5, IDAssetSpec{
+		Name: "Gold", Symbol: "GLD", Decimals: 6, Supply: "1000000",
+	}, opts)
+	if err != nil {
+		t.Fatalf("DraftAssetCreate after milestone: %v", err)
+	}
+	_ = draft.Release(ctx)
+	w, err = e.idRelay.TimeLockWindow(ctx, e.transport, tip)
+	if err != nil || w.RoundSlots != 53 || w.EarliestUnlockSlot != 106 {
+		t.Fatalf("TimeLockWindow after milestone: %+v err=%v", w, err)
+	}
+
+	// A relay that switches chain on a later configuration read is refused as WrongChain.
+	e.relay.set("/network/configuration", testnetConfiguration(t, otherGenesis))
+	if _, err := e.idRelay.DraftOptions(ctx, e.transport, IDDraftOptions{}); errorCode(err) != "WrongChain" {
+		t.Fatalf("DraftOptions on wrong chain: got %v, want WrongChain", err)
+	}
+	if _, err := e.idRelay.TimeLockWindow(ctx, e.transport, tip); errorCode(err) != "WrongChain" {
+		t.Fatalf("TimeLockWindow on wrong chain: got %v, want WrongChain", err)
 	}
 }
