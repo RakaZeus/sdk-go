@@ -350,7 +350,7 @@ type IDAccountLocks struct {
 }
 
 // IDLockQuery selects the locks of AccountLocks: an empty Role or Kind selects all. Limit zero
-// asks for the node's default page.
+// asks for the node's default page (100 entries).
 type IDLockQuery struct {
 	Role   string
 	Kind   string
@@ -385,7 +385,11 @@ func (r *IDRelay) AccountLocks(ctx context.Context, t *Transport, address string
 		args["kind"] = q.Kind
 	}
 	if q.Limit != 0 || q.Offset != 0 {
-		args["page"] = map[string]any{"offset": q.Offset, "limit": q.Limit}
+		limit := q.Limit
+		if limit == 0 {
+			limit = 100
+		}
+		args["page"] = map[string]any{"offset": q.Offset, "limit": limit}
 	}
 	raw, err := r.Read(ctx, t, "accountLocks", args)
 	if err != nil {
