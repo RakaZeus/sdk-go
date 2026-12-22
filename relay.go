@@ -96,10 +96,18 @@ func (c *IDChain) checkRelay(ctx context.Context, t *Transport, url string) (uin
 	return started.Handle, json.RawMessage(response.Body), nil
 }
 
+func relayReleased() error {
+	return &Error{Code: "InvalidArgument", Message: "relay is released"}
+}
+
 // gate holds a relay a request fails over to to the chain, once: it is the gate of Transport.sendFrom.
 func (r *IDRelay) gate(t *Transport) func(context.Context, string) error {
 	return func(ctx context.Context, url string) error {
 		r.mu.Lock()
+		if r.checked == nil {
+			r.mu.Unlock()
+			return relayReleased()
+		}
 		_, known := r.checked[url]
 		r.mu.Unlock()
 		if known {
@@ -110,19 +118,30 @@ func (r *IDRelay) gate(t *Transport) func(context.Context, string) error {
 			return err
 		}
 		r.mu.Lock()
-		defer r.mu.Unlock()
+		if r.checked == nil {
+			r.mu.Unlock()
+			_ = r.sdk.call(context.Background(), "idRelayRelease", map[string]any{"relay": handle}, nil)
+			return relayReleased()
+		}
 		if _, again := r.checked[url]; again {
+			r.mu.Unlock()
 			_ = r.sdk.call(context.Background(), "idRelayRelease", map[string]any{"relay": handle}, nil)
 			return nil
 		}
 		r.checked[url] = handle
+		r.mu.Unlock()
 		return nil
 	}
 }
 
-// Release forgets the relay.
+// Release forgets the relay. Later reads on a released relay fail with InvalidArgument without
+// contacting any relay.
 func (r *IDRelay) Release(ctx context.Context) error {
 	r.mu.Lock()
+	if r.checked == nil {
+		r.mu.Unlock()
+		return nil
+	}
 	handles := []uint32{r.handle}
 	for _, handle := range r.checked {
 		if handle != r.handle {
@@ -198,8 +217,11 @@ func historyRequired(err error) bool {
 // unknown_field updates only that session's in-memory history version.
 func (r *IDRelay) exchange(ctx context.Context, t *Transport, url, operation string, args any, retried *bool) (json.RawMessage, NodeResponse, error) {
 	r.mu.Lock()
-	session := r.checked[url]
+	session, ok := r.checked[url]
 	r.mu.Unlock()
+	if !ok {
+		return nil, NodeResponse{}, relayReleased()
+	}
 	if args == nil {
 		args = map[string]any{}
 	}

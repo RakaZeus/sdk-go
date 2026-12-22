@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -168,5 +169,153 @@ func TestFailoverChecksTheIdentityOfEachRelayItUses(t *testing.T) {
 	}
 	if second.count("/network/configuration") != 1 || second.count("/network/fees") != 2 {
 		t.Fatalf("the second relay was asked for its configuration %d times and for fees %d times", second.count("/network/configuration"), second.count("/network/fees"))
+	}
+}
+
+func TestReadOnReleasedRelayReturnsError(t *testing.T) {
+	s := testSDK(t)
+	ctx := t.Context()
+	fees := tnFile(t, "network-fees.testnet.answer.json")
+	good := testnetConfiguration(t, tnGenesis)
+
+	connect := func(urls ...string) (*IDRelay, *Transport) {
+		t.Helper()
+		profile := NewIDDevnet(IDDevnetOptions{Relays: urls, ChainID: "17668", GenesisHash: tnGenesis})
+		chain, err := s.LoadIDChain(ctx, profile, testnetNetwork(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = chain.Release(context.Background()) })
+		transport := transportOf(t, s, TransportOptions{MinInterval: -1}, urls...)
+		relay, err := chain.ConnectRelay(ctx, transport)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = relay.Release(context.Background()) })
+		return relay, transport
+	}
+
+	t.Run("after release", func(t *testing.T) {
+		server := newIdentityRelay(t, map[string][]byte{"/network/configuration": good, "/network/fees": fees})
+		relay, transport := connect(server.URL + "/api")
+		if _, err := relay.Read(ctx, transport, "networkFees", nil); err != nil {
+			t.Fatalf("read before release: %v", err)
+		}
+		cfgBefore, feesBefore := server.count("/network/configuration"), server.count("/network/fees")
+		if err := relay.Release(ctx); err != nil {
+			t.Fatalf("first release: %v", err)
+		}
+		if err := relay.Release(ctx); err != nil {
+			t.Fatalf("second release: %v", err)
+		}
+		if _, err := relay.Read(ctx, transport, "networkFees", nil); errorCode(err) != "InvalidArgument" {
+			t.Fatalf("read after release: got %v, want InvalidArgument", err)
+		}
+		if server.count("/network/configuration") != cfgBefore || server.count("/network/fees") != feesBefore {
+			t.Fatalf("released relay sent requests: cfg %d->%d, fees %d->%d",
+				cfgBefore, server.count("/network/configuration"), feesBefore, server.count("/network/fees"))
+		}
+	})
+
+	t.Run("released during failover", func(t *testing.T) {
+		first := newIdentityRelay(t, map[string][]byte{"/network/configuration": good})
+		var target atomic.Pointer[IDRelay]
+		var secondFees atomic.Int32
+		second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			path := strings.TrimPrefix(r.URL.Path, "/api")
+			if path == "/network/configuration" {
+				if r := target.Load(); r != nil {
+					_ = r.Release(context.Background())
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(good)
+				return
+			}
+			secondFees.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(fees)
+		}))
+		t.Cleanup(second.Close)
+		third := newIdentityRelay(t, map[string][]byte{"/network/configuration": good, "/network/fees": fees})
+
+		relay, transport := connect(first.URL+"/api", second.URL+"/api", third.URL+"/api")
+		target.Store(relay)
+
+		if _, err := relay.Read(ctx, transport, "networkFees", nil); errorCode(err) != "InvalidArgument" {
+			t.Fatalf("read released during failover: got %v, want InvalidArgument", err)
+		}
+		if secondFees.Load() != 0 {
+			t.Fatalf("second relay answered %d fee requests after release", secondFees.Load())
+		}
+		if third.count("/network/configuration") != 0 || third.count("/network/fees") != 0 {
+			t.Fatalf("third relay was contacted after release")
+		}
+	})
+}
+
+func TestReleasedRelayConcurrentReads(t *testing.T) {
+	s := testSDK(t)
+	ctx := t.Context()
+	fees := tnFile(t, "network-fees.testnet.answer.json")
+	good := testnetConfiguration(t, tnGenesis)
+
+	for _, failover := range []bool{false, true} {
+		name := "primary"
+		if failover {
+			name = "failover"
+		}
+		t.Run(name, func(t *testing.T) {
+			for range 6 {
+				var urls []string
+				if failover {
+					first := newIdentityRelay(t, map[string][]byte{"/network/configuration": good})
+					second := newIdentityRelay(t, map[string][]byte{"/network/configuration": good, "/network/fees": fees})
+					urls = []string{first.URL + "/api", second.URL + "/api"}
+				} else {
+					first := newIdentityRelay(t, map[string][]byte{"/network/configuration": good, "/network/fees": fees})
+					urls = []string{first.URL + "/api"}
+				}
+				profile := NewIDDevnet(IDDevnetOptions{Relays: urls, ChainID: "17668", GenesisHash: tnGenesis})
+				chain, err := s.LoadIDChain(ctx, profile, testnetNetwork(t))
+				if err != nil {
+					t.Fatal(err)
+				}
+				transport := transportOf(t, s, TransportOptions{MinInterval: -1}, urls...)
+				relay, err := chain.ConnectRelay(ctx, transport)
+				if err != nil {
+					_ = chain.Release(context.Background())
+					t.Fatal(err)
+				}
+
+				start := make(chan struct{})
+				var wg sync.WaitGroup
+				for range 6 {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						<-start
+						for range 3 {
+							_, err := relay.Read(ctx, transport, "networkFees", nil)
+							if err != nil && errorCode(err) != "InvalidArgument" {
+								t.Errorf("concurrent read returned unexpected error: %v", err)
+							}
+						}
+					}()
+				}
+				for range 2 {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						<-start
+						if err := relay.Release(ctx); err != nil {
+							t.Errorf("concurrent release: %v", err)
+						}
+					}()
+				}
+				close(start)
+				wg.Wait()
+				_ = chain.Release(context.Background())
+			}
+		})
 	}
 }

@@ -97,7 +97,8 @@ in force (the asset release's switches, fee floors and limits) as the node does.
 `IDRelay.Read(ctx, transport, operation, args)` prepares one of the node's operations in the module,
 sends it through the transport (so the relay list, pacing and backoff above apply), and returns the
 answer decoded and checked: the stamp of its block, the chain, the shape of its fields. `Raw` also
-returns the body as it was sent. The typed reads are `AccountDetails` (nonce, pool nonce, name, the
+returns the body as it was sent. Once `IDRelay.Release` has been called, further reads fail with
+`InvalidArgument` without sending a request. The typed reads are `AccountDetails` (nonce, pool nonce, name, the
 account's authentication record, which `PlanSigners` reads), `AccountLocks` (the open locks of an
 account, by role and kind, a page at a time) and `Lock`. `Submit` sends 1 to 40 signed transactions
 and returns the node's verdict for each: accepted, broadcast, excess and invalid (with a refusal
