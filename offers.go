@@ -139,20 +139,24 @@ func (o *IDOffer) Release(ctx context.Context) error {
 }
 
 // ReadOffer reads an offer file made for this chain, with the specification's codes (BuildRefused
-// with the problem "offer-file:<code>"). The signatures are not checked: see IDSignedOffer.Verify.
+// with the problem "offer-file:<code>"). A carried key whose address is not the maker is refused
+// with BuildRefused (problem "offer-maker"). The signatures are not checked: see
+// IDSignedOffer.Verify.
 func (c *IDChain) ReadOffer(ctx context.Context, file string) (*IDSignedOffer, error) {
 	return c.sdk.signedOffer(ctx, "idOfferRead", map[string]any{"chain": c.handle, "file": file})
 }
 
-// ReadOfferBytes reads the body of a swap's offer part (the offer and its witness) strictly. The
-// signatures are not checked: see IDSignedOffer.Verify.
+// ReadOfferBytes reads the body of a swap's offer part (the offer and its witness) strictly. A
+// carried key whose address is not the maker is refused with BuildRefused (problem "offer-maker").
+// The signatures are not checked: see IDSignedOffer.Verify.
 func (c *IDChain) ReadOfferBytes(ctx context.Context, body []byte) (*IDSignedOffer, error) {
 	return c.sdk.signedOffer(ctx, "idOfferRead", map[string]any{"chain": c.handle, "bytes": hex.EncodeToString(body)})
 }
 
 // Verify verifies the maker's signatures over the offer against account (the maker's account key),
 // with second the second key of a maker that has one. With neither it verifies against the key the
-// offer carries. A failure is InvalidSignature.
+// offer carries. A carried key whose address is not the maker is refused with BuildRefused
+// (problem "offer-maker"); a bad signature is InvalidSignature.
 func (o *IDSignedOffer) Verify(ctx context.Context, account, second *IDAccount) error {
 	args := map[string]any{"signedOffer": o.handle}
 	for name, key := range map[string]*IDAccount{"key": account, "secondKey": second} {

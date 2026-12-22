@@ -527,6 +527,103 @@ func TestAllTypesSwap(t *testing.T) {
 	}
 }
 
+func TestReadOfferBytesRefusesForgedCarriedKey(t *testing.T) {
+	e := newTNEnv(t)
+	ctx := t.Context()
+	victim, other := e.account("forged offer victim"), e.account("forged offer other")
+	asset := strings.Repeat("b2", 32)
+	victimTerms := IDOfferTerms{
+		Maker: victim.Address, Give: IDOfferSide{Asset: asset, Amount: "500"},
+		Want: IDOfferSide{Asset: tnRoot, Amount: "9000"}, ExpiryHeight: 5000, MakerNonce: 4,
+	}
+	victimOffer, err := e.chain.DraftOffer(ctx, victimTerms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer victimOffer.Release(ctx)
+
+	// Control 1: an offer carrying the maker's own key reads back and verifies with nil keys.
+	victimSigned, err := victimOffer.Sign(ctx, true, IDSigner{Account: victim})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer victimSigned.Release(ctx)
+	readCarried, err := e.chain.ReadOfferBytes(ctx, victimSigned.Bytes)
+	if err != nil {
+		t.Fatalf("maker carried-key offer: %v", err)
+	}
+	defer readCarried.Release(ctx)
+	if !readCarried.Summary.CarriedKey || readCarried.Summary.Maker != victim.Address {
+		t.Fatalf("maker carried-key summary: %+v", readCarried.Summary)
+	}
+	if err = readCarried.Verify(ctx, nil, nil); err != nil {
+		t.Fatalf("maker carried-key verify: %v", err)
+	}
+
+	// Control 2: an offer without a carried key reads back and verifies against the maker's key.
+	keyless, err := victimOffer.Sign(ctx, false, IDSigner{Account: victim})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer keyless.Release(ctx)
+	readKeyless, err := e.chain.ReadOfferBytes(ctx, keyless.Bytes)
+	if err != nil {
+		t.Fatalf("keyless offer: %v", err)
+	}
+	defer readKeyless.Release(ctx)
+	if readKeyless.Summary.CarriedKey {
+		t.Fatalf("keyless offer carried a key: %+v", readKeyless.Summary)
+	}
+	if err = readKeyless.Verify(ctx, victim, nil); err != nil {
+		t.Fatalf("keyless verify: %v", err)
+	}
+
+	// Assemble offer bytes naming victim as maker, carrying other's public key, and signed by other
+	// over victim's offer payload. The swap offer body is 141 unsigned bytes followed by the witness.
+	otherTerms := victimTerms
+	otherTerms.Maker = other.Address
+	otherOffer, err := e.chain.DraftOffer(ctx, otherTerms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer otherOffer.Release(ctx)
+	otherSigned, err := otherOffer.Sign(ctx, true, IDSigner{Account: other})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer otherSigned.Release(ctx)
+	otherWitness, err := victimOffer.Witness(ctx, 0, other, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgedSig := mustHex(t, otherWitness.Signature)
+	if len(victimSigned.Bytes) <= 141 || len(otherSigned.Bytes) <= 141+len(forgedSig) {
+		t.Fatalf("unexpected offer byte lengths: victim=%d other=%d sig=%d", len(victimSigned.Bytes), len(otherSigned.Bytes), len(forgedSig))
+	}
+	forged := make([]byte, len(otherSigned.Bytes))
+	copy(forged[:141], victimSigned.Bytes[:141])
+	copy(forged[141:], otherSigned.Bytes[141:])
+	copy(forged[len(forged)-len(forgedSig):], forgedSig)
+
+	if _, err = e.chain.ReadOfferBytes(ctx, forged); errorCode(err) != "BuildRefused" || problemOf(err) != "offer-maker" {
+		t.Fatalf("ReadOfferBytes on mismatched carried key: got %v (code=%q problem=%q), want BuildRefused problem=offer-maker", err, errorCode(err), problemOf(err))
+	}
+
+	// The same mismatched carried-key witness in an offer file is refused with offer-maker too.
+	var fileObj map[string]any
+	if err = json.Unmarshal([]byte(victimSigned.File), &fileObj); err != nil {
+		t.Fatal(err)
+	}
+	fileObj["witness"] = hex.EncodeToString(forged[141:])
+	forgedFile, err := json.Marshal(fileObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = e.chain.ReadOffer(ctx, string(forgedFile)); errorCode(err) != "BuildRefused" || problemOf(err) != "offer-maker" {
+		t.Fatalf("ReadOffer on mismatched carried key: got %v (code=%q problem=%q), want BuildRefused problem=offer-maker", err, errorCode(err), problemOf(err))
+	}
+}
+
 func TestAllTypesFollowTheMilestone(t *testing.T) {
 	// A network whose switches are off refuses the operations of the asset release as the node does,
 	// before anything is signed.
