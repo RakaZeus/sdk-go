@@ -80,7 +80,8 @@ transaction the pool let go of before its block was known ends the wait with `Fi
 look the block up in an indexer and start again with `FinalityWaitOptions.Block`. An error that
 repeating the request does not mend is returned with its code (`Node`, with the node's own code in the
 details, or `BadResponse` when an error code disagrees with the HTTP status); a node that is syncing,
-unavailable, or holding with `upgrade_required` is asked again. The flag is the relay's word, not a
+unavailable, or holding with `upgrade_required` is asked again, and so is a relay whose web server
+answers HTTP 502, 503 or 504 with a page of its own. The flag is the relay's word, not a
 proof.
 
 The Go package types no more of the finality routes than this wait needs. The figures of

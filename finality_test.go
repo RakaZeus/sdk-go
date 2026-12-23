@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -35,7 +36,7 @@ func finFixture(t testing.TB, name string) []byte {
 	return data
 }
 
-// finRoute is one answer of a route: a fixture and a status.
+// finRoute is one answer of a route: a fixture (or, when it begins with "<", the page itself) and a status.
 type finRoute struct {
 	file   string
 	status int
@@ -71,6 +72,10 @@ func newFinRelay(t *testing.T, routes map[string][]finRoute) *finRelay {
 			status = http.StatusOK
 		}
 		w.WriteHeader(status)
+		if strings.HasPrefix(next.file, "<") { // a page of a web server in front of the relay, not a file
+			_, _ = w.Write([]byte(next.file))
+			return
+		}
 		_, _ = w.Write(finFixture(t, next.file))
 	}))
 	t.Cleanup(relay.Close)
@@ -311,6 +316,35 @@ func TestWaitFinalAskedAgainOnANodeThatIsSyncingAndEndedByAnErrorThatRepeatingDo
 	}
 	if !slices.Equal(sleeps.asked, []time.Duration{2 * time.Second}) {
 		t.Fatalf("slept %v", sleeps.asked)
+	}
+}
+
+func TestWaitFinalAsksAgainAfterAPageOfAWebServerInFrontOfTheRelay(t *testing.T) {
+	s := testSDK(t)
+	const page = "<html><body>Bad Gateway</body></html>"
+	for _, test := range []struct {
+		status int
+		sleeps []time.Duration
+		code   string
+	}{
+		{http.StatusBadGateway, []time.Duration{2 * time.Second}, "Node"},
+		{http.StatusServiceUnavailable, []time.Duration{2 * time.Second}, "Node"},
+		{http.StatusGatewayTimeout, []time.Duration{2 * time.Second}, "Node"},
+		{http.StatusInternalServerError, nil, "BadResponse"},
+	} {
+		relay := newFinRelay(t, map[string][]finRoute{
+			"/api/network/configuration": {{file: "network-configuration.answer.json"}},
+			"/api/mempool/transaction": {
+				{file: page, status: test.status},
+				{file: "error-not-supported.answer.json", status: http.StatusNotImplemented},
+			},
+		})
+		chain, transport := finChain(t, s, relay)
+		var sleeps finSleeps
+		_, err := chain.WaitFinal(context.Background(), transport, finTx, FinalityWaitOptions{Sleep: sleeps.sleep})
+		if code := errorCode(err); code != test.code || !slices.Equal(sleeps.asked, test.sleeps) {
+			t.Fatalf("HTTP %d: error %v, slept %v", test.status, err, sleeps.asked)
+		}
 	}
 }
 
