@@ -493,3 +493,157 @@ func TestSubmitConcurrentWithRelease(t *testing.T) {
 		wg.Wait()
 	}
 }
+
+// Low-level Transport.Send follows the same rule for /transaction/submit: uncertain outcomes
+// return the first relay's error or 5xx answer immediately without asking the next relay, while
+// unreachable dial failures and persistent HTTP 429 still move to the next relay, and reads keep
+// normal failover.
+func TestSubmitViaTransportSendFollowsSameRule(t *testing.T) {
+	s := testSDK(t)
+	ctx := t.Context()
+	body := `{"network_identifier":{"blockchain":"iceroot","network":"testnet"},"transactions":["00"]}`
+	submitReq := NodeRequest{
+		Method:  http.MethodPost,
+		Target:  "/transaction/submit",
+		Body:    &body,
+		Headers: [][2]string{{"Content-Type", "application/json"}},
+	}
+	alreadyInPool := `{"accepted":[],"broadcast":[],"excess":[],"invalid":[{"index":0,"error":{"code":3000,"message":"transaction_refused","retriable":false,"details":{"refusal":"already_in_pool"}}}]}`
+
+	t.Run("uncertain failures do not ask the second relay", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			target     string
+			handler    http.HandlerFunc
+			wantStatus uint16
+			wantCode   string
+		}{
+			{
+				name:   "dropped connection",
+				target: "/transaction/submit",
+				handler: func(w http.ResponseWriter, _ *http.Request) {
+					conn, _, err := w.(http.Hijacker).Hijack()
+					if err == nil {
+						_ = conn.Close()
+					}
+				},
+				wantCode: "NodeUnavailable",
+			},
+			{
+				name:   "HTTP 503 server error",
+				target: "/transaction/submit",
+				handler: func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte(`{"code":6001,"message":"unavailable","retriable":true}`))
+				},
+				wantStatus: http.StatusServiceUnavailable,
+			},
+			{
+				name:   "HTTP 504 with query string",
+				target: "/transaction/submit?retry=0",
+				handler: func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "text/html")
+					w.WriteHeader(http.StatusGatewayTimeout)
+					_, _ = w.Write([]byte("<html>504</html>"))
+				},
+				wantStatus: http.StatusGatewayTimeout,
+			},
+			{
+				name:   "HTTP 302 redirect",
+				target: "/transaction/submit",
+				handler: func(w http.ResponseWriter, r *http.Request) {
+					http.Redirect(w, r, "http://127.0.0.1:1/elsewhere", http.StatusFound)
+				},
+				wantCode: "NodeUnavailable",
+			},
+			{
+				name:   "oversized body",
+				target: "/transaction/submit",
+				handler: func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Length", strconv.FormatInt((8<<20)+1, 10))
+					w.WriteHeader(http.StatusOK)
+				},
+				wantCode: "NodeUnavailable",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var secondAsked atomic.Int32
+				one := httptest.NewServer(tc.handler)
+				t.Cleanup(one.Close)
+				two := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					secondAsked.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusUnprocessableEntity)
+					_, _ = w.Write([]byte(alreadyInPool))
+				}))
+				t.Cleanup(two.Close)
+
+				transport := transportOf(t, s, TransportOptions{}, one.URL+"/api", two.URL+"/api")
+				req := submitReq
+				req.Target = tc.target
+				res, err := transport.Send(ctx, req)
+				if tc.wantCode != "" {
+					if errorCode(err) != tc.wantCode {
+						t.Fatalf("Send error = %v (code %q), want %q (status %d body %s)", err, errorCode(err), tc.wantCode, res.Status, res.Body)
+					}
+				} else if err != nil || res.Status != tc.wantStatus {
+					t.Fatalf("Send = (status %d, err %v), want status %d, nil", res.Status, err, tc.wantStatus)
+				}
+				if secondAsked.Load() != 0 {
+					t.Fatalf("second relay was asked %d times, want 0", secondAsked.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("unreachable or rate-limited relay still moves to the second relay", func(t *testing.T) {
+		for _, mode := range []string{"unreachable", "rate-limited"} {
+			t.Run(mode, func(t *testing.T) {
+				var secondAsked atomic.Int32
+				one := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Retry-After", "3600")
+					w.WriteHeader(http.StatusTooManyRequests)
+				}))
+				t.Cleanup(one.Close)
+				two := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					secondAsked.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusUnprocessableEntity)
+					_, _ = w.Write([]byte(alreadyInPool))
+				}))
+				t.Cleanup(two.Close)
+
+				transport := transportOf(t, s, TransportOptions{}, one.URL+"/api", two.URL+"/api")
+				if mode == "unreachable" {
+					one.Close()
+				}
+				res, err := transport.Send(ctx, submitReq)
+				if err != nil || res.Status != http.StatusUnprocessableEntity || secondAsked.Load() != 1 {
+					t.Fatalf("%s: status=%d err=%v second=%d", mode, res.Status, err, secondAsked.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("non-submit POST read still fails over on 503", func(t *testing.T) {
+		var secondAsked atomic.Int32
+		one := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		t.Cleanup(one.Close)
+		two := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			secondAsked.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		t.Cleanup(two.Close)
+
+		transport := transportOf(t, s, TransportOptions{}, one.URL+"/api", two.URL+"/api")
+		readBody := `{}`
+		res, err := transport.Send(ctx, NodeRequest{Method: http.MethodPost, Target: "/finality/status", Body: &readBody})
+		if err != nil || res.Status != http.StatusOK || secondAsked.Load() != 1 {
+			t.Fatalf("read failover: status=%d err=%v second=%d", res.Status, err, secondAsked.Load())
+		}
+	})
+}

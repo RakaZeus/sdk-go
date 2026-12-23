@@ -19,14 +19,18 @@ also accepts an HTTP client and request headers. A supplied `*http.Client` is us
 follows no redirect, whatever its `CheckRedirect` says, and an answer that came from another URL
 than the one asked (a doer of another type that followed a redirect itself) is refused as a
 redirect. `Transport.Send` does not check which chain a relay serves: that is for the caller, from
-the answers, as is the order in which uncertain submissions are retried (a transport failure after a transaction
-was sent can mean uncertain acceptance, so look the transaction up before sending it again).
+the answers, as is checking or retrying uncertain submissions. For `/transaction/submit`,
+`Transport.Send` moves to the next relay only when no connection could be established or the relay
+stays rate limited (HTTP 429), returning any other failure or server error answer immediately so an
+uncertain submission is not sent to another relay (look the transaction up or re-send the same
+signed bytes before making a new one).
 
 The transport keeps the core's bounds (`transportLimits`), as its Rust and TypeScript clients do.
 A relay is unavailable for a request when it cannot be reached, when it answers with a redirect,
 which is never followed, or with a server error (HTTP 5xx), when it declares or sends an answer
 longer than 8 MiB, or when it stays rate limited. Reads then ask the next relay; `IDRelay.Submit`
-(and direct `IDRelay.Read` or `IDRelay.Raw` calls with `"submit"`) follow the stricter rule below.
+(and direct `IDRelay.Read` or `IDRelay.Raw` calls with `"submit"`, as well as `/transaction/submit`
+through `Transport.Send`) follow the stricter rule below.
 `IDRelay` and
 `IDChain.WaitFinal` hold every relay they fail over to to the chain first, by that relay's own
 `/network/configuration`, once: a relay that serves another chain, even one of the same network name,

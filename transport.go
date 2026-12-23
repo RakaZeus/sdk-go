@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	neturl "net/url"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -171,6 +172,11 @@ func (t *Transport) throttle(ctx context.Context) error {
 // sends an answer longer than the core's limit, or stays rate limited. The outcome is the last
 // relay's: its error, or its server error's answer.
 //
+// For /transaction/submit, Send moves to the next relay only when no connection could be
+// established or the relay stays rate limited (HTTP 429): a dropped connection, server error,
+// redirect, or oversized answer is returned at once so an uncertain submission is not sent to
+// another relay.
+//
 // Send does not check which chain a relay serves. A caller that takes the answers of whichever
 // relay answers must hold each relay to its chain: IDRelay and IDChain.WaitFinal do, for every relay
 // they send to.
@@ -183,9 +189,17 @@ func (t *Transport) Send(ctx context.Context, request NodeRequest) (NodeResponse
 // is set, it is asked before a relay is used; a relay it refuses is unavailable for the request, as
 // one that cannot be reached, and the next is tried. The outcome is then the last relay's error.
 func (t *Transport) sendFrom(ctx context.Context, request NodeRequest, gate func(context.Context, string) error) (NodeResponse, string, error) {
-	return t.tryRelays(ctx, gate, false, func(url string) (NodeResponse, bool, error) {
+	return t.tryRelays(ctx, gate, isSubmitRequest(request), func(url string) (NodeResponse, bool, error) {
 		return t.attemptOnce(ctx, url, request, nil)
 	})
+}
+
+// isSubmitRequest reports whether request targets the node's transaction submission route, which
+// must not fail over to another relay once the request may have reached the first relay.
+func isSubmitRequest(request NodeRequest) bool {
+	target, _, _ := strings.Cut(request.Target, "?")
+	target, _, _ = strings.Cut(target, "#")
+	return strings.HasSuffix(path.Clean("/"+target), "/transaction/submit")
 }
 
 // tryRelays runs exchange only after the relay has passed the chain check.
