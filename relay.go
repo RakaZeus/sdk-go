@@ -27,6 +27,9 @@ import (
 //     IDRelay.AccountLocks), and a lock's state, secret and expiry;
 //   - asset {assetId}, assetList {creator?, symbol?, page?}, assetExits {assetId, page?};
 //   - networkStatus, networkFees, networkOptions, block, blockTransaction (includeRaw, historyVersion), mempoolTransaction.
+//
+// Paged reads accept page as an IDPage (or map with optional offset and limit); an omitted offset
+// defaults to 0 and an omitted limit defaults to 100 in the core.
 type IDRelay struct {
 	// Configuration is the relay's /network/configuration answer as read when ConnectRelay opened
 	// the relay. DraftOptions and TimeLockWindow read /network/configuration fresh on each call
@@ -354,8 +357,16 @@ type IDAccountLocks struct {
 	NextOffset *uint64         `json:"next_offset"`
 }
 
-// IDLockQuery selects the locks of AccountLocks: an empty Role or Kind selects all. Limit zero
-// asks for the node's default page (100 entries).
+// IDPage selects one page of a paged IDRelay read (mempool, validatorList, validatorVoters,
+// assetList, assetExits, accountLocks and finalityElection). A zero Offset or Limit is omitted
+// from JSON so the core supplies its defaults (offset 0, limit 100).
+type IDPage struct {
+	Offset uint64 `json:"offset,omitempty"`
+	Limit  uint64 `json:"limit,omitempty"`
+}
+
+// IDLockQuery selects the locks of AccountLocks: an empty Role or Kind selects all. Zero Offset
+// or Limit lets the core apply its defaults (offset 0, limit 100 entries).
 type IDLockQuery struct {
 	Role   string
 	Kind   string
@@ -390,11 +401,7 @@ func (r *IDRelay) AccountLocks(ctx context.Context, t *Transport, address string
 		args["kind"] = q.Kind
 	}
 	if q.Limit != 0 || q.Offset != 0 {
-		limit := q.Limit
-		if limit == 0 {
-			limit = 100
-		}
-		args["page"] = map[string]any{"offset": q.Offset, "limit": limit}
+		args["page"] = IDPage{Offset: q.Offset, Limit: q.Limit}
 	}
 	raw, err := r.Read(ctx, t, "accountLocks", args)
 	if err != nil {

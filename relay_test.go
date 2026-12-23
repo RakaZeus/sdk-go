@@ -173,6 +173,93 @@ func TestAccountLocksNextPageWithTheDefaultLimit(t *testing.T) {
 	}
 }
 
+func TestPagedReadsUseCoreDefaults(t *testing.T) {
+	e := newTNEnv(t)
+	ctx := t.Context()
+	bob := e.account("paging bob")
+	asset := strings.Repeat("a1", 32)
+
+	// IDPage omits zero Offset and zero Limit so the core supplies its own defaults.
+	if raw, err := json.Marshal(IDPage{Offset: 100}); err != nil || string(raw) != `{"offset":100}` {
+		t.Fatalf("IDPage{Offset: 100} = %s (%v)", raw, err)
+	}
+	if raw, err := json.Marshal(IDPage{Limit: 25}); err != nil || string(raw) != `{"limit":25}` {
+		t.Fatalf("IDPage{Limit: 25} = %s (%v)", raw, err)
+	}
+	if raw, err := json.Marshal(IDPage{}); err != nil || string(raw) != `{}` {
+		t.Fatalf("IDPage{} = %s (%v)", raw, err)
+	}
+
+	e.relay.set("/mempool", map[string]any{"transaction_identifiers": []any{}, "total_count": 0})
+	e.relay.set("/validator/list", tnAnswer(map[string]any{"validators": []any{}, "total_count": 0}))
+	e.relay.set("/validator/voters", tnAnswer(map[string]any{"voters": []any{}, "total_count": 0}))
+	e.relay.set("/asset/list", tnAnswer(map[string]any{"assets": []any{}, "total_count": 0}))
+	e.relay.set("/asset/exits", tnAnswer(map[string]any{
+		"asset_id": asset, "migrated_out": "0", "exits": []any{}, "total_count": 0,
+		"note": "the chain does not check the memo or the destination",
+	}))
+	e.relay.set("/account/locks", tnAnswer(map[string]any{"locks": []any{}, "total_count": 0}))
+	e.relay.set("/finality/election", tnAnswer(map[string]any{"enforced": false}))
+
+	routes := []struct {
+		op   string
+		path string
+		base map[string]any
+	}{
+		{"mempool", "/mempool", map[string]any{}},
+		{"validatorList", "/validator/list", map[string]any{}},
+		{"validatorVoters", "/validator/voters", map[string]any{"name": "exampleval"}},
+		{"assetList", "/asset/list", map[string]any{}},
+		{"assetExits", "/asset/exits", map[string]any{"assetId": asset}},
+		{"accountLocks", "/account/locks", map[string]any{"address": bob.Address}},
+		{"finalityElection", "/finality/election", map[string]any{}},
+	}
+
+	pages := []struct {
+		name       string
+		page       any
+		wantOffset uint64
+		wantLimit  uint64
+	}{
+		{"offset only (IDPage)", IDPage{Offset: 100}, 100, 100},
+		{"limit only (IDPage)", IDPage{Limit: 25}, 0, 25},
+		{"both omitted (IDPage)", IDPage{}, 0, 100},
+		{"offset only (map)", map[string]any{"offset": 100}, 100, 100},
+		{"limit only (map)", map[string]any{"limit": 25}, 0, 25},
+		{"empty map", map[string]any{}, 0, 100},
+		{"null offset and limit", map[string]any{"offset": nil, "limit": nil}, 0, 100},
+	}
+
+	for _, r := range routes {
+		for _, p := range pages {
+			args := map[string]any{"page": p.page}
+			for k, v := range r.base {
+				args[k] = v
+			}
+			if _, err := e.idRelay.Read(ctx, e.transport, r.op, args); err != nil {
+				t.Fatalf("%s %s: %v", r.op, p.name, err)
+			}
+			var asked struct {
+				Offset uint64 `json:"offset"`
+				Limit  uint64 `json:"limit"`
+			}
+			body := e.relay.last(r.path).Body
+			if err := json.Unmarshal([]byte(body), &asked); err != nil || asked.Offset != p.wantOffset || asked.Limit != p.wantLimit {
+				t.Fatalf("%s %s: body=%s (err=%v), want offset=%d limit=%d", r.op, p.name, body, err, p.wantOffset, p.wantLimit)
+			}
+		}
+
+		// Explicit limit: 0 is still refused by the core.
+		zeroArgs := map[string]any{"page": map[string]any{"offset": 0, "limit": 0}}
+		for k, v := range r.base {
+			zeroArgs[k] = v
+		}
+		if _, err := e.idRelay.Read(ctx, e.transport, r.op, zeroArgs); errorCode(err) != "InvalidRequest" {
+			t.Fatalf("%s explicit limit=0: got %v, want InvalidRequest", r.op, err)
+		}
+	}
+}
+
 func hexOf(b []byte) string { return strings.ToLower(hex.EncodeToString(b)) }
 
 // A hash lock is refunded only once its expiry is final, and an early refund is refused clearly,
