@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `Transport.Send` also applies the single-relay rule to `/transaction/submit` requests, moving to the next relay only when no connection could be established or the relay stays rate limited.
+- `IDRelay.Submit` (and direct `IDRelay.Read` or `IDRelay.Raw` calls with `"submit"`) now moves to the next relay only when the current relay certainly did not take the transactions (no connection could be established, wrong chain, or persistent HTTP 429). Lost connections, server errors, redirects, and unreadable or oversized answers are returned immediately as uncertain outcomes; reads keep failover across relays.
 - `ReadOfferBytes`, `ReadOffer` and `IDSignedOffer.Verify` refuse offers carrying a public key that does not hash to the maker with `BuildRefused` (`problem: "offer-maker"`).
 - `/network/status` decodes `upgrade_required` and future sync stages while preserving the stage name (`IDNetworkStatus`, `IDSyncStage`), so `IDChain.WaitFinal` keeps polling and `IDRelay.TimeLockWindow` succeeds during an activation hold.
 - `/account/received` answer types (`IDReceivedAnswer`, `IDReceivedRow`, `IDReceivedKind`) accept `asset_create`, `time_lock_claim`, `htlc_claim`, `htlc_refund`, `swap` and unknown future kinds.

@@ -8,11 +8,16 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
+	"net/http/httptrace"
+	neturl "net/url"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -167,6 +172,11 @@ func (t *Transport) throttle(ctx context.Context) error {
 // sends an answer longer than the core's limit, or stays rate limited. The outcome is the last
 // relay's: its error, or its server error's answer.
 //
+// For /transaction/submit, Send moves to the next relay only when no connection could be
+// established or the relay stays rate limited (HTTP 429): a dropped connection, server error,
+// redirect, or oversized answer is returned at once so an uncertain submission is not sent to
+// another relay.
+//
 // Send does not check which chain a relay serves. A caller that takes the answers of whichever
 // relay answers must hold each relay to its chain: IDRelay and IDChain.WaitFinal do, for every relay
 // they send to.
@@ -179,14 +189,24 @@ func (t *Transport) Send(ctx context.Context, request NodeRequest) (NodeResponse
 // is set, it is asked before a relay is used; a relay it refuses is unavailable for the request, as
 // one that cannot be reached, and the next is tried. The outcome is then the last relay's error.
 func (t *Transport) sendFrom(ctx context.Context, request NodeRequest, gate func(context.Context, string) error) (NodeResponse, string, error) {
-	return t.tryRelays(ctx, gate, func(url string) (NodeResponse, error) {
-		return t.attempt(ctx, url, request)
+	return t.tryRelays(ctx, gate, isSubmitRequest(request), func(url string) (NodeResponse, bool, error) {
+		return t.attemptOnce(ctx, url, request, nil)
 	})
+}
+
+// isSubmitRequest reports whether request targets the node's transaction submission route, which
+// must not fail over to another relay once the request may have reached the first relay.
+func isSubmitRequest(request NodeRequest) bool {
+	target, _, _ := strings.Cut(request.Target, "?")
+	target, _, _ = strings.Cut(target, "#")
+	return strings.HasSuffix(path.Clean("/"+target), "/transaction/submit")
 }
 
 // tryRelays runs exchange only after the relay has passed the chain check.
 // A session-dependent request must be prepared for the URL actually tried.
-func (t *Transport) tryRelays(ctx context.Context, gate func(context.Context, string) error, exchange func(string) (NodeResponse, error)) (NodeResponse, string, error) {
+// When once is true, a later relay is tried only when exchange reports that the
+// current relay certainly did not take the request (unsent is true).
+func (t *Transport) tryRelays(ctx context.Context, gate func(context.Context, string) error, once bool, exchange func(string) (NodeResponse, bool, error)) (NodeResponse, string, error) {
 	var last error
 	var answer *NodeResponse
 	var answerFrom string
@@ -200,7 +220,14 @@ func (t *Transport) tryRelays(ctx context.Context, gate func(context.Context, st
 				continue
 			}
 		}
-		response, err := exchange(relay)
+		response, unsent, err := exchange(relay)
+		if once {
+			if !unsent {
+				return response, relay, err
+			}
+			last, answer = err, nil
+			continue
+		}
 		if serverError(response) {
 			last, answer, answerFrom = err, &response, relay
 			continue
@@ -232,14 +259,24 @@ func (t *Transport) attempt(ctx context.Context, relay string, request NodeReque
 // Keep the normal rate-limit policy on an ordinary read. Once a retry has
 // been used, do not start a history refresh or a new backoff sequence.
 func (t *Transport) attemptRead(ctx context.Context, relay string, request NodeRequest, retried *bool) (NodeResponse, error) {
+	response, _, err := t.attemptOnce(ctx, relay, request, retried)
+	return response, err
+}
+
+// attemptOnce sends request to relay alone and also reports whether the relay certainly did not
+// take the request (no connection could be established, or it stayed rate limited with HTTP 429).
+func (t *Transport) attemptOnce(ctx context.Context, relay string, request NodeRequest, retried *bool) (NodeResponse, bool, error) {
 	allowBackoff := retried == nil || !*retried
 	for attempt := uint32(0); ; attempt++ {
 		if err := t.throttle(ctx); err != nil {
-			return NodeResponse{}, err
+			return NodeResponse{}, false, err
 		}
-		response, err := t.fetch(ctx, relay, request)
-		if err != nil || response.Status != http.StatusTooManyRequests {
-			return response, err
+		response, unsent, err := t.fetch(ctx, relay, request)
+		if err != nil {
+			return NodeResponse{}, unsent, err
+		}
+		if response.Status != http.StatusTooManyRequests {
+			return response, false, nil
 		}
 		seconds := retryAfterSeconds(response.Headers)
 		args := map[string]any{"attempt": attempt, "retryAfterMs": nil}
@@ -252,17 +289,17 @@ func (t *Transport) attemptRead(ctx context.Context, relay string, request NodeR
 		}
 		var delay *uint64
 		if err = t.sdk.call(ctx, "backoffDelay", args, &delay); err != nil {
-			return NodeResponse{}, err
+			return NodeResponse{}, false, err
 		}
 		if delay == nil || *delay > t.limits.MaxRetryAfterMs || !allowBackoff {
 			details, _ := json.Marshal(map[string]any{"retryAfterSeconds": seconds})
-			return NodeResponse{}, &Error{Code: "RateLimited", Message: "rate limited by the node", Details: details}
+			return NodeResponse{}, true, &Error{Code: "RateLimited", Message: "rate limited by the node", Details: details}
 		}
 		if retried != nil {
 			*retried = true
 		}
 		if err = t.pause(ctx, time.Duration(*delay)*time.Millisecond); err != nil {
-			return NodeResponse{}, err
+			return NodeResponse{}, false, err
 		}
 	}
 }
@@ -283,16 +320,17 @@ func retryAfterSeconds(headers [][2]string) *uint64 {
 	return nil
 }
 
-// fetch makes one HTTP exchange with relay.
-func (t *Transport) fetch(ctx context.Context, relay string, request NodeRequest) (NodeResponse, error) {
+// fetch makes one HTTP exchange with relay. unsent is true only when err proves that no connection
+// was established to the requested URL before any request bytes were sent.
+func (t *Transport) fetch(ctx context.Context, relay string, request NodeRequest) (NodeResponse, bool, error) {
 	var body io.Reader
 	if request.Body != nil {
 		body = strings.NewReader(*request.Body)
 	}
-	url := relay + request.Target
-	req, err := http.NewRequestWithContext(ctx, request.Method, url, body)
+	target := relay + request.Target
+	req, err := http.NewRequestWithContext(ctx, request.Method, target, body)
 	if err != nil {
-		return NodeResponse{}, err
+		return NodeResponse{}, false, err
 	}
 	req.Header = t.options.Headers.Clone()
 	if req.Header == nil {
@@ -304,28 +342,34 @@ func (t *Transport) fetch(ctx context.Context, relay string, request NodeRequest
 	// Answers are read as they are sent. Go's transport decompresses an answer when it asked
 	// for compression itself, and naming an encoding stops that for any transport.
 	req.Header.Set("Accept-Encoding", "identity")
+	var responded atomic.Bool
+	trace := &httptrace.ClientTrace{
+		GotFirstResponseByte: func() { responded.Store(true) },
+	}
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 	res, err := t.options.HTTP.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return NodeResponse{}, ctx.Err()
+			return NodeResponse{}, false, ctx.Err()
 		}
-		return NodeResponse{}, unavailable(request.Method+" "+url, err)
+		unsent := !responded.Load() && dialFailed(err, req.URL.String())
+		return NodeResponse{}, unsent, unavailable(request.Method+" "+target, err)
 	}
 	// A doer that followed a redirect by itself answers from another URL than the one asked: its
 	// answer is not the relay's, and is refused as the redirect it came from.
 	if res.Request != nil && res.Request.URL != nil && res.Request.URL.String() != req.URL.String() {
 		_ = res.Body.Close()
-		return NodeResponse{}, &Error{Code: "NodeUnavailable", Message: fmt.Sprintf("%s %s was answered from another URL: the HTTP client followed a redirect, which the transport does not allow", request.Method, url)}
+		return NodeResponse{}, false, &Error{Code: "NodeUnavailable", Message: fmt.Sprintf("%s %s was answered from another URL: the HTTP client followed a redirect, which the transport does not allow", request.Method, target)}
 	}
 	// A redirect would take the request to a host the profile does not name: the relay is
 	// unavailable for the request, as one that cannot be reached, and its body is not read.
 	if res.StatusCode >= 300 && res.StatusCode < 400 {
 		_ = res.Body.Close()
-		return NodeResponse{}, &Error{Code: "NodeUnavailable", Message: fmt.Sprintf("%s %s answered with a redirect (HTTP %d), which the transport does not follow", request.Method, url, res.StatusCode)}
+		return NodeResponse{}, false, &Error{Code: "NodeUnavailable", Message: fmt.Sprintf("%s %s answered with a redirect (HTTP %d), which the transport does not follow", request.Method, target, res.StatusCode)}
 	}
-	data, err := t.read(ctx, res, request.Method+" "+url)
+	data, err := t.read(ctx, res, request.Method+" "+target)
 	if err != nil {
-		return NodeResponse{}, err
+		return NodeResponse{}, false, err
 	}
 	// The core reads a body as UTF-8 text, and JSON would carry other bytes to it as U+FFFD. A
 	// successful answer that is not UTF-8 is refused here as the core refuses it. An error status
@@ -334,7 +378,7 @@ func (t *Transport) fetch(ctx context.Context, relay string, request NodeRequest
 		if res.StatusCode >= 200 && res.StatusCode < 300 {
 			reason := fmt.Sprintf("HTTP %d: not UTF-8", res.StatusCode)
 			details, _ := json.Marshal(map[string]string{"reason": reason})
-			return NodeResponse{}, &Error{Code: "BadResponse", Message: "the node's response cannot be used: " + reason, Details: details}
+			return NodeResponse{}, false, &Error{Code: "BadResponse", Message: "the node's response cannot be used: " + reason, Details: details}
 		}
 		data = nil
 	}
@@ -344,7 +388,24 @@ func (t *Transport) fetch(ctx context.Context, relay string, request NodeRequest
 			response.Headers = append(response.Headers, [2]string{k, v})
 		}
 	}
-	return response, nil
+	return response, false, nil
+}
+
+// dialFailed reports whether err proves no connection was established to targetURL before any
+// request bytes were sent. An error naming a different URL (from a client that followed a
+// redirect) or any error that does not unwrap to a dial or DNS lookup failure returns false so
+// uncertain outcomes are never treated as unsent.
+func dialFailed(err error, targetURL string) bool {
+	var urlErr *neturl.Error
+	if errors.As(err, &urlErr) && urlErr.URL != "" && urlErr.URL != targetURL {
+		return false
+	}
+	var op *net.OpError
+	if errors.As(err, &op) {
+		return op.Op == "dial"
+	}
+	var dns *net.DNSError
+	return errors.As(err, &dns)
 }
 
 // read reads the body of res, closing it, up to the core's answer limit. A relay that declares or

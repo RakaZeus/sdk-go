@@ -213,12 +213,12 @@ func (h *waitHistory) send(ctx context.Context, t *Transport, request NodeReques
 			h.plain = request
 			h.versioned = make(map[string]NodeRequest)
 		}
-		response, from, err := t.tryRelays(ctx, gate, func(url string) (NodeResponse, error) {
+		response, from, err := t.tryRelays(ctx, gate, false, func(url string) (NodeResponse, bool, error) {
 			query, ok := h.versioned[url]
 			if !ok {
 				query = h.plain
 			}
-			return t.attempt(ctx, url, query)
+			return t.attemptOnce(ctx, url, query, nil)
 		})
 		h.from = from
 		return response, err
