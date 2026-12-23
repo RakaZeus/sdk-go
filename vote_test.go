@@ -265,3 +265,19 @@ func TestVoteOfflineExcludedAndFlagged(t *testing.T) {
 		t.Fatalf("non-boolean voteOffline: got %v, want InvalidArgument", err)
 	}
 }
+
+// The operation "voter" answers with one word, which is no JSON in the core and must reach the caller.
+func TestVoteVoterAnswersWithItsWord(t *testing.T) {
+	ctx, sdk := t.Context(), testSDK(t)
+	snapshot := makeVoteSnapshot(20)
+	text, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for address, want := range map[string]string{snapshot.Records[0].Address: `"validator"`, "somebody-else": `"ordinary"`} {
+		answer, err := sdk.Vote(ctx, "voter", string(text), address, "")
+		if err != nil || string(answer) != want {
+			t.Fatalf("voter %s: %s, %v; want %s", address, answer, err, want)
+		}
+	}
+}

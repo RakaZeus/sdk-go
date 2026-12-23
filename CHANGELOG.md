@@ -12,6 +12,7 @@
 - Error answers whose listed Mesh error code disagrees with the HTTP status (including non-429 answers carrying code `5000`) fail with `BadResponse` and stop `IDChain.WaitFinal`, and unlisted codes retry only on HTTP `502`, `503` or `504`.
 - Finality wait steps keep `retryAfterSeconds` when a `/network/options` refresh during history negotiation is rate limited.
 - Paged relay reads refuse non-empty pages past `total_count`, `/account/all-balances` checks `"spendable"` currencies and unique group assets (leaving `locked_as_sender` and `locked_as_recipient` unfiltered), and filtered `/asset/list` reads check returned `creator` and `symbol` against the filter (`BadResponse`).
+- `SDK.Vote` answers the operation `voter` (`"validator"` or `"ordinary"`). It failed with `InvalidArgument` for every account.
 - `VoteSnapshot` and `VoteValidatorRecord` support optional `VoteOffline` (`voteOffline`); validators marked offline are excluded across all four modes and flagged with `VoteShortfallOffline` (`"offline"`) in `evaluate` and `check`.
 - `SDK.Vote` compares validator addresses case-insensitively (`ValidatorCannotVote` and `duplicate-address`), rejects rank `0` and duplicate ranks (`InvalidSnapshot`, `field: "rank"`), and `no-penalty-record` reasons state that no penalty record was provided in the snapshot rather than claiming the network keeps none.
 - Paged `IDRelay` reads (`IDPage` or `page` maps, including `IDRelay.AccountLocks`) let the core supply its defaults when `offset` (`0`) or `limit` (`100`) is omitted, while refusing an explicit zero `limit`.
