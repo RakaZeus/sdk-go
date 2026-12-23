@@ -12,7 +12,7 @@ Derive keys, build and sign wallet transactions, sign messages and v2 sign-in pa
 
 > **Status:** Active pre-1.0 Go SDK (install from `prod` or pin a commit). Speaks the IceRoot chain's native formats: ML-DSA-65 keys derived from a recovery phrase or 32-byte seed, Bech32m addresses (`tice` on test networks, `ice` on mainnet), v2 sign-in messages, wallet transactions, relay transport, and finality polling.
 >
-> The public testnet is live. See the [current block height](https://scan.iceroot.com/?net=testnet) and the latest [Heartwood Core release, v0.2.0-testnet.1](https://github.com/iceroot-network/heartwood-core/releases/tag/v0.2.0-testnet.1). Use `NewIDDevnet` to connect to `https://api-testnet.iceroot.com/api` (`chain_id: 17668`, `tice`, `genesis_hash: 355df584875be7a1f2d5c581afc3e6cb161e70fc9ea114922336139c16a9f454`). Mainnet remains inactive until launch. Use `Capabilities` to inspect what a profile supports.
+> The public testnet is live. See the [current block height](https://scan.iceroot.com/?net=testnet) and the latest [Heartwood Core release, v0.2.1-testnet.1](https://github.com/iceroot-network/heartwood-core/releases/tag/v0.2.1-testnet.1). Use `NewIDDevnet` to connect to `https://api-testnet.iceroot.com/api` (`chain_id: 17668`, `tice`, `genesis_hash: 355df584875be7a1f2d5c581afc3e6cb161e70fc9ea114922336139c16a9f454`). Mainnet remains inactive until launch. Use `Capabilities` to inspect what a profile supports.
 
 ---
 
