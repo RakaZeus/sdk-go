@@ -176,5 +176,6 @@ record. Never submit or verify `Unsigned` as a signed transaction.
 
 `DecodeNodeTransaction` and `VerifyNodeTransaction` return `SealedTransaction`
 for a sealed row. `NodeActivity` can still display its body, including the
-amounts credited by lock operations. For block-level rewards and donations,
-check `tx.IsBlockLevel()` and read `tx.Operations` directly.
+amounts credited by lock operations. For block-level rewards and
+protocol-level funding (`DONATION` operations), check `tx.IsBlockLevel()` and
+read `tx.Operations` directly.
