@@ -118,7 +118,7 @@ func ParseNodeTransaction(answer json.RawMessage) (IDNodeTransaction, error) {
 }
 
 // IsBlockLevel reports whether the transaction is the block's own entry (Metadata.Kind "block"): the
-// producer's payout (REWARD operations) and the donations (DONATION operations) credited at the end of a
+// producer's payout (REWARD operations) and the protocol-level funding (DONATION operations) credited at the end of a
 // block. The indexer lists it in an account's history next to the account's transactions. It has no sender,
 // no type name, no fee and no transaction bytes, so DecodeNodeTransaction does not read it: read its
 // Operations instead, and its identifier is the block's.
@@ -128,7 +128,7 @@ func (t IDNodeTransaction) IsBlockLevel() bool { return t.Metadata.Kind == "bloc
 // A status of sealed takes precedence even over a contradictory raw field.
 func (t IDNodeTransaction) signedBytes() ([]byte, error) {
 	if t.IsBlockLevel() {
-		return nil, &Error{Code: "InvalidArgument", Message: "a block's own entry (its reward and donations) is not a transaction: read its operations"}
+		return nil, &Error{Code: "InvalidArgument", Message: "a block's own entry (its reward and protocol-level funding) is not a transaction: read its operations"}
 	}
 	switch t.Metadata.WitnessStatus {
 	case "sealed":
