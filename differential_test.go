@@ -226,14 +226,18 @@ func TestDifferential(t *testing.T) {
 		records = records[:1+rng.IntN(len(records))]
 		snapshot["records"] = records
 		snapshot["height"] = fmt.Sprint(5000000 + rng.IntN(1000000))
-		for _, item := range records {
+		ranks := rng.Perm(max(110, len(records)))
+		for j, item := range records {
 			r := item.(map[string]any)
-			r["rank"] = 1 + rng.IntN(110)
+			r["rank"] = 1 + ranks[j]
 			r["seatedDaysInWindow"] = rng.IntN(31)
 			assigned := 1 + rng.IntN(10000)
 			r["production"] = map[string]any{"forged": assigned - rng.IntN(assigned/10+1), "assigned": assigned}
 			r["payouts"] = map[string]any{"perUnitWeight": fmt.Sprint(1 + rng.Uint64()%100000000000), "intervals": 30}
 			r["penalties"] = map[string]any{"jailedInWindow": rng.IntN(50) == 0, "equivocationInWindow": rng.IntN(70) == 0, "ever": rng.IntN(15) == 0}
+		}
+		if i%50 == 0 && len(records) >= 2 {
+			records[1].(map[string]any)["rank"] = records[0].(map[string]any)["rank"]
 		}
 		snap, _ := json.Marshal(snapshot)
 		mode := modes[rng.IntN(4)]

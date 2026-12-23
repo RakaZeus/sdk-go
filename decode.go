@@ -41,11 +41,22 @@ func (c *IDChain) DecodeTransaction(ctx context.Context, signed []byte, configur
 	return out, err
 }
 
+// IDAssetTotal is one asset's totals on a transaction when the asset layer is in force.
+type IDAssetTotal struct {
+	Currency IDCurrency `json:"currency"`
+	Issued   string     `json:"issued"`
+	Burned   string     `json:"burned"`
+	Exited   string     `json:"exited"`
+	Outflow  string     `json:"outflow"`
+	Inflow   string     `json:"inflow"`
+}
+
 // IDNodeTransaction is the part of a node's transaction answer (blockTransaction, mempoolTransaction,
 // a block's transactions) a history reader needs: the operations the node lists, one per account
 // change, with their types and amounts, and the transaction's own description. Read the answer with
 // includeRaw to get signed bytes for full rows. A sealed row has only a body and
 // operations for display. Metadata.Size is nil when its original length is unknown.
+// Metadata.AssetTotals is nil when omitted by an older node or before the asset layer is in force.
 type IDNodeTransaction struct {
 	TransactionIdentifier struct {
 		Hash string `json:"hash"`
@@ -67,6 +78,7 @@ type IDNodeTransaction struct {
 		CarriedKey    string          `json:"carried_key,omitempty"`
 		Raw           string          `json:"raw,omitempty"`
 		Finalized     *bool           `json:"finalized"`
+		AssetTotals   []IDAssetTotal  `json:"asset_totals,omitempty"`
 	} `json:"metadata"`
 }
 

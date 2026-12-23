@@ -73,7 +73,8 @@ no route from a transaction's id to its block, and the Go package has no client 
 transaction the pool let go of before its block was known ends the wait with `FinalityBlockUnknown`:
 look the block up in an indexer and start again with `FinalityWaitOptions.Block`. An error that
 repeating the request does not mend is returned with its code (`Node`, with the node's own code in the
-details); a node that is syncing or unavailable is asked again. The flag is the relay's word, not a
+details, or `BadResponse` when an error code disagrees with the HTTP status); a node that is syncing,
+unavailable, or holding with `upgrade_required` is asked again. The flag is the relay's word, not a
 proof.
 
 The Go package types no more of the finality routes than this wait needs. The figures of
@@ -98,12 +99,19 @@ current `/network/configuration` and `/network/status`.
 
 `IDRelay.Read(ctx, transport, operation, args)` prepares one of the node's operations in the module,
 sends it through the transport (so the relay list, pacing and backoff above apply), and returns the
-answer decoded and checked: the stamp of its block, the chain, the shape of its fields. `Raw` also
+answer decoded and checked: the stamp of its block, the chain, the shape of its fields, page bounds,
+spendable balance currencies, asset list filters, and error code status parity. `Raw` also
 returns the body as it was sent. Once `IDRelay.Release` has been called, further reads fail with
-`InvalidArgument` without sending a request. The typed reads are `AccountDetails` (nonce, pool nonce, name, the
+`InvalidArgument` without sending a request. Paged reads accept `IDPage` (or a `page` map whose
+omitted `offset` defaults to `0` and omitted `limit` defaults to `100` in the core; explicit
+`limit: 0` is refused). The typed reads are `AccountDetails` (nonce, pool nonce, name, the
 account's authentication record, which `PlanSigners` reads), `AccountLocks` (the open locks of an
-account, by role and kind, a page at a time) and `Lock`. `Submit` sends 1 to 40 signed transactions
-and returns the node's verdict for each: accepted, broadcast, excess and invalid (with a refusal
+account, by role and kind, a page at a time) and `Lock` (missing locks report `lock_not_found` via
+`(*Error).NodeDetails`); typed answer structs (`IDNetworkStatus`, `IDReceivedAnswer`,
+`IDValidatorAnswer`, `IDValidatorPage`, `IDRoundAnswer`, `IDValidatorRounds`,
+`IDValidatorSnapshotAnswer`, `IDIndexerStatus`) decode extended fields and leave omitted fields
+`nil`. `Submit` sends 1 to 40 signed transactions and returns one verdict for each: accepted,
+broadcast, excess (allowing repeated hashes under pool limits) and invalid (with a refusal
 reason). A transport failure after the request was sent can mean the transaction was accepted: look it
 up (`mempoolTransaction`, `blockTransaction`) before sending it again.
 
