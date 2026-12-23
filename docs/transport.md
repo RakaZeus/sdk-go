@@ -19,13 +19,19 @@ also accepts an HTTP client and request headers. A supplied `*http.Client` is us
 follows no redirect, whatever its `CheckRedirect` says, and an answer that came from another URL
 than the one asked (a doer of another type that followed a redirect itself) is refused as a
 redirect. `Transport.Send` does not check which chain a relay serves: that is for the caller, from
-the answers, as is the order in which uncertain submissions are retried (a transport failure after a transaction
-was sent can mean uncertain acceptance, so look the transaction up before sending it again).
+the answers, as is checking or retrying uncertain submissions. For `/transaction/submit`,
+`Transport.Send` moves to the next relay only when no connection could be established or the relay
+stays rate limited (HTTP 429), returning any other failure or server error answer immediately so an
+uncertain submission is not sent to another relay (look the transaction up or re-send the same
+signed bytes before making a new one).
 
 The transport keeps the core's bounds (`transportLimits`), as its Rust and TypeScript clients do.
 A relay is unavailable for a request when it cannot be reached, when it answers with a redirect,
 which is never followed, or with a server error (HTTP 5xx), when it declares or sends an answer
-longer than 8 MiB, or when it stays rate limited. The next relay is then asked. `IDRelay` and
+longer than 8 MiB, or when it stays rate limited. Reads then ask the next relay; `IDRelay.Submit`
+(and direct `IDRelay.Read` or `IDRelay.Raw` calls with `"submit"`, as well as `/transaction/submit`
+through `Transport.Send`) follow the stricter rule below.
+`IDRelay` and
 `IDChain.WaitFinal` hold every relay they fail over to to the chain first, by that relay's own
 `/network/configuration`, once: a relay that serves another chain, even one of the same network name,
 is skipped and its answers are never used. When no other relay
@@ -74,7 +80,8 @@ transaction the pool let go of before its block was known ends the wait with `Fi
 look the block up in an indexer and start again with `FinalityWaitOptions.Block`. An error that
 repeating the request does not mend is returned with its code (`Node`, with the node's own code in the
 details, or `BadResponse` when an error code disagrees with the HTTP status); a node that is syncing,
-unavailable, or holding with `upgrade_required` is asked again. The flag is the relay's word, not a
+unavailable, or holding with `upgrade_required` is asked again, and so is a relay whose web server
+answers HTTP 502, 503 or 504 with a page of its own. The flag is the relay's word, not a
 proof.
 
 The Go package types no more of the finality routes than this wait needs. The figures of
@@ -112,8 +119,17 @@ account, by role and kind, a page at a time) and `Lock` (missing locks report `l
 `IDValidatorSnapshotAnswer`, `IDIndexerStatus`) decode extended fields and leave omitted fields
 `nil`. `Submit` sends 1 to 40 signed transactions and returns one verdict for each: accepted,
 broadcast, excess (allowing repeated hashes under pool limits) and invalid (with a refusal
-reason). A transport failure after the request was sent can mean the transaction was accepted: look it
-up (`mempoolTransaction`, `blockTransaction`) before sending it again.
+reason). An entry in `invalid` with the refusal `already_in_pool` or `already_confirmed` means
+that transaction was already accepted into the mempool or confirmed on chain: do not treat it as
+not sent or build a replacement transaction at the next nonce. `Submit` (and direct `Read` or
+`Raw` calls with `"submit"`) asks the next relay only when the current relay certainly did not take
+the transactions: no connection could be established (a dial or DNS lookup error before any
+response), the relay serves another chain, or it stays rate limited (HTTP 429). Any other failure
+(a lost connection, a server error such as the node's `unavailable`, a redirect, an oversized or
+unreadable answer, or an error from a custom `HTTPDoer` that does not prove dialing failed) is
+returned at once because the outcome is unknown: look the transactions up (`mempoolTransaction`,
+`blockTransaction`) or re-send the same signed transactions before creating a new one. Reads keep
+their failover across relays.
 
 ## Transaction history v1
 

@@ -165,7 +165,8 @@ func (r *IDRelay) Release(ctx context.Context) error {
 
 // Raw prepares operation (see IDRelay), sends it through t and returns the answer's body as the
 // relay sent it, with the decoded answer. A node's refusal is an *Error with the code Node and
-// its code, refusal and field in Details.
+// its code, refusal and field in Details. Reads fail over across relays on transport and server
+// errors; the "submit" operation follows the single-relay rule described on Submit.
 //
 // Reading networkOptions enables history v1 on that relay if advertised. block and
 // blockTransaction accept historyVersion (or history_version) as the number 1, but
@@ -176,11 +177,12 @@ func (r *IDRelay) Raw(ctx context.Context, t *Transport, operation string, args 
 	if operation == "block" || operation == "blockTransaction" {
 		retried = new(bool)
 	}
-	response, url, err := t.tryRelays(ctx, r.gate(t), func(url string) (NodeResponse, error) {
+	response, url, err := t.tryRelays(ctx, r.gate(t), operation == "submit", func(url string) (NodeResponse, bool, error) {
 		var answer NodeResponse
+		var unsent bool
 		var callErr error
-		decoded, answer, callErr = r.exchange(ctx, t, url, operation, args, retried)
-		return answer, callErr
+		decoded, answer, unsent, callErr = r.exchange(ctx, t, url, operation, args, retried)
+		return answer, unsent, callErr
 	})
 	if response.Status == 0 {
 		return nil, nil, err
@@ -190,7 +192,7 @@ func (r *IDRelay) Raw(ctx context.Context, t *Transport, operation string, args 
 		return decoded, body, err
 	}
 	*retried = true
-	options, refresh, refreshErr := r.exchange(ctx, t, url, "networkOptions", nil, retried)
+	options, refresh, _, refreshErr := r.exchange(ctx, t, url, "networkOptions", nil, retried)
 	if refreshErr != nil {
 		return nil, json.RawMessage(refresh.Body), refreshErr
 	}
@@ -200,7 +202,7 @@ func (r *IDRelay) Raw(ctx context.Context, t *Transport, operation string, args 
 	if json.Unmarshal(options, &advertised) != nil || !slices.Contains(advertised.Versions, 1) {
 		return nil, body, err
 	}
-	decoded, response, err = r.exchange(ctx, t, url, operation, args, retried)
+	decoded, response, _, err = r.exchange(ctx, t, url, operation, args, retried)
 	return decoded, json.RawMessage(response.Body), err
 }
 
@@ -219,12 +221,12 @@ func historyRequired(err error) bool {
 
 // exchange uses the checked session for this URL. Decoding networkOptions and
 // unknown_field updates only that session's in-memory history version.
-func (r *IDRelay) exchange(ctx context.Context, t *Transport, url, operation string, args any, retried *bool) (json.RawMessage, NodeResponse, error) {
+func (r *IDRelay) exchange(ctx context.Context, t *Transport, url, operation string, args any, retried *bool) (json.RawMessage, NodeResponse, bool, error) {
 	r.mu.Lock()
 	session, ok := r.checked[url]
 	r.mu.Unlock()
 	if !ok {
-		return nil, NodeResponse{}, relayReleased()
+		return nil, NodeResponse{}, false, relayReleased()
 	}
 	if args == nil {
 		args = map[string]any{}
@@ -234,14 +236,14 @@ func (r *IDRelay) exchange(ctx context.Context, t *Transport, url, operation str
 		Request NodeRequest `json:"request"`
 	}
 	if err := r.sdk.call(ctx, "idRelayPrepare", map[string]any{"relay": session, "operation": operation, "args": args}, &call); err != nil {
-		return nil, NodeResponse{}, err
+		return nil, NodeResponse{}, false, err
 	}
 	defer func() {
 		_ = r.sdk.call(context.Background(), "idCallRelease", map[string]any{"call": call.Handle}, nil)
 	}()
-	response, err := t.attemptRead(ctx, url, call.Request, retried)
+	response, unsent, err := t.attemptOnce(ctx, url, call.Request, retried)
 	if err != nil {
-		return nil, NodeResponse{}, err
+		return nil, NodeResponse{}, unsent, err
 	}
 	headers := response.Headers
 	if headers == nil {
@@ -249,7 +251,7 @@ func (r *IDRelay) exchange(ctx context.Context, t *Transport, url, operation str
 	}
 	var decoded json.RawMessage
 	err = r.sdk.call(ctx, "idCallDecode", map[string]any{"call": call.Handle, "status": response.Status, "headers": headers, "body": response.Body}, &decoded)
-	return decoded, response, err
+	return decoded, response, false, err
 }
 
 // Read prepares operation (see IDRelay), sends it through t and returns the decoded answer.
@@ -275,9 +277,17 @@ func (r *IDRelay) DraftOptions(ctx context.Context, t *Transport, o IDDraftOptio
 }
 
 // Submit sends 1 to 40 signed transactions and returns the node's answer (accepted, broadcast,
-// excess and invalid, with a refusal reason for each invalid one). A transport failure after a
-// transaction was sent can mean uncertain acceptance: look the transaction up (mempoolTransaction,
-// blockTransaction) before sending it again.
+// excess and invalid, with a refusal reason for each invalid one). An entry in invalid with the
+// refusal already_in_pool or already_confirmed means the transaction is already in the mempool or
+// already confirmed on chain: do not treat it as refused or create a new transaction at the next
+// nonce.
+//
+// Unlike reads, Submit asks the next relay only when the current one certainly did not take the
+// transactions: no connection could be made, the relay serves another chain, or it stays rate
+// limited (HTTP 429). Any other failure (a lost connection, a server error such as the node's
+// "unavailable", a redirect, or an answer that cannot be read) is returned at once because the
+// outcome is unknown: look the transactions up (mempoolTransaction, blockTransaction) or re-send
+// the same signed transactions before creating a new one.
 func (r *IDRelay) Submit(ctx context.Context, t *Transport, transactions ...IDSignedTransaction) (json.RawMessage, error) {
 	encoded := make([]string, len(transactions))
 	for i, transaction := range transactions {
