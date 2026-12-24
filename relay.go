@@ -140,8 +140,8 @@ func (r *IDRelay) gate(t *Transport) func(context.Context, string) error {
 	}
 }
 
-// Release forgets the relay. Later reads on a released relay fail with InvalidArgument without
-// contacting any relay.
+// Release forgets the relay, also when ctx has ended. Later reads on a released relay fail with
+// InvalidArgument without contacting any relay.
 func (r *IDRelay) Release(ctx context.Context) error {
 	r.mu.Lock()
 	if r.checked == nil {
@@ -158,7 +158,7 @@ func (r *IDRelay) Release(ctx context.Context) error {
 	r.mu.Unlock()
 	var first error
 	for _, handle := range handles {
-		if err := r.sdk.call(ctx, "idRelayRelease", map[string]any{"relay": handle}, nil); err != nil && first == nil {
+		if err := r.sdk.release(ctx, "idRelayRelease", map[string]any{"relay": handle}); err != nil && first == nil {
 			first = err
 		}
 	}

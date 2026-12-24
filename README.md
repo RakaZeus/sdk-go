@@ -101,7 +101,7 @@ func main() {
 `GeneratePhrase`, `CheckPhrase`, `IDAccountFromPhrase`, `IDAccountFromPhraseBytes`, `IDAccountFromSeed`, `IDAddressPool`:
 
 - New accounts use 24-word recovery phrases; imports accept 18, 21, or 24 words at derivation path `m/44'/1'/account'/0'/index'`. Validator, second, and multisig member keys derive from a 32-byte seed.
-- Secret keys stay inside the WebAssembly module: Go receives only the address, public key, and path, and signs via `IDAccount`. Call `Release` when done to wipe key memory. Byte-slice helpers wipe caller buffers after use.
+- Secret keys stay inside the WebAssembly module: Go receives only the address, public key, and path, and signs via `IDAccount`. Call `Release` when done to wipe key memory. It works with a context that has ended too, so a deferred `Release` in a request that ran into its time limit still wipes the key. Byte-slice helpers wipe caller buffers after use, so give each call a slice of its own.
 
 ### Keystores
 
