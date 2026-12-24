@@ -169,8 +169,8 @@ func (p IDSignerPlan) Options(o IDDraftOptions) IDDraftOptions {
 // to the drafts (plan.Address) and to every later read; it never derives the address again from
 // the key that signs.
 //
-//	details, raw, _ := relay.AccountDetails(ctx, transport, accountAddress) // the original address
-//	plan, _ := chain.PlanSigners(ctx, details, accountKey, secondKey)
+//	_, raw, _ := relay.AccountDetails(ctx, transport, accountAddress) // the original address
+//	plan, _ := chain.PlanSigners(ctx, raw, accountKey, secondKey)
 //	draft, _ := chain.DraftTransfer(ctx, plan.Address, nonce, outputs, plan.Options(opts))
 //	tx, _ := draft.Sign(ctx, plan.Signers...)
 func (c *IDChain) PlanSigners(ctx context.Context, details json.RawMessage, keys ...*IDAccount) (IDSignerPlan, error) {
