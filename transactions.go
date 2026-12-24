@@ -309,7 +309,7 @@ func (d *IDDraft) Witness(ctx context.Context, member uint8, account *IDAccount)
 
 // Release discards the held transaction draft.
 func (d *IDDraft) Release(ctx context.Context) error {
-	return d.sdk.call(ctx, "idDraftRelease", map[string]any{"draft": d.handle}, nil)
+	return d.sdk.release(ctx, "idDraftRelease", map[string]any{"draft": d.handle})
 }
 
 // IDNameAuthorizationRequest is a holder's permission for a specific claimant. The holder's
@@ -371,5 +371,5 @@ func (d *IDNameAuthorizationDraft) SignNameAuthorization(ctx context.Context, si
 
 // Release discards the held authorization draft.
 func (d *IDNameAuthorizationDraft) Release(ctx context.Context) error {
-	return d.sdk.call(ctx, "idNameAuthorizationRelease", map[string]any{"draft": d.handle}, nil)
+	return d.sdk.release(ctx, "idNameAuthorizationRelease", map[string]any{"draft": d.handle})
 }

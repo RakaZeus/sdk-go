@@ -135,7 +135,7 @@ func (o *IDOffer) Attach(ctx context.Context, witnesses []IDWitness) (*IDSignedO
 
 // Release discards the held offer.
 func (o *IDOffer) Release(ctx context.Context) error {
-	return o.sdk.call(ctx, "idOfferRelease", map[string]any{"offer": o.handle}, nil)
+	return o.sdk.release(ctx, "idOfferRelease", map[string]any{"offer": o.handle})
 }
 
 // ReadOffer reads an offer file made for this chain, with the specification's codes (BuildRefused
@@ -173,7 +173,7 @@ func (o *IDSignedOffer) Verify(ctx context.Context, account, second *IDAccount) 
 
 // Release discards the held signed offer.
 func (o *IDSignedOffer) Release(ctx context.Context) error {
-	return o.sdk.call(ctx, "idSignedOfferRelease", map[string]any{"signedOffer": o.handle}, nil)
+	return o.sdk.release(ctx, "idSignedOfferRelease", map[string]any{"signedOffer": o.handle})
 }
 
 // SwapOffer reads the maker's signed offer out of the bytes of a SWAP transaction, for the history

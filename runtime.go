@@ -86,8 +86,10 @@ func (s *SDK) lock(ctx context.Context) error {
 }
 func (s *SDK) unlock() { s.gate <- struct{}{} }
 
-// Close wipes the instance's linear memory and releases all resources. It is idempotent.
+// Close wipes the instance's linear memory and releases all resources, also when ctx has ended. It
+// waits for a call that is running, and it is idempotent.
 func (s *SDK) Close(ctx context.Context) error {
+	ctx = context.WithoutCancel(ctx)
 	if err := s.lock(ctx); err != nil {
 		return err
 	}
@@ -140,6 +142,14 @@ func encodeRequest(args map[string]any) ([]byte, error) {
 		data = append(data, '"')
 	}
 	return append(data, '}'), nil
+}
+
+// release is call for an operation that frees what the module holds. It runs also when ctx has
+// ended, as the context of a request has after its time limit or once its client has gone away: a
+// Release deferred there must still wipe the key or give the relay's place back. It waits for a
+// call that is running.
+func (s *SDK) release(ctx context.Context, op string, args map[string]any) error {
+	return s.call(context.WithoutCancel(ctx), op, args, nil)
 }
 
 func (s *SDK) call(ctx context.Context, op string, args map[string]any, out any) error {

@@ -105,7 +105,7 @@ func (s *SDK) LoadIDChain(ctx context.Context, p Profile, network json.RawMessag
 
 // Release forgets the chain. Accounts made on it stay usable on another chain.
 func (c *IDChain) Release(ctx context.Context) error {
-	return c.sdk.call(ctx, "idChainRelease", map[string]any{"chain": c.handle}, nil)
+	return c.sdk.release(ctx, "idChainRelease", map[string]any{"chain": c.handle})
 }
 
 // IDAccount holds an ML-DSA-65 key in one SDK instance. Public metadata remains usable after
@@ -186,9 +186,9 @@ func (s *SDK) IDAccountFromSeed(ctx context.Context, chain *IDChain, seed []byte
 	return s.idAccount(ctx, "idKeySeed", map[string]any{"hrp": chain.Hrp, "seed": secret(seed)})
 }
 
-// Release wipes the secret key. Signing afterwards fails with KeyReleased.
+// Release wipes the secret key, also when ctx has ended. Signing afterwards fails with KeyReleased.
 func (a *IDAccount) Release(ctx context.Context) error {
-	return a.sdk.call(ctx, "idKeyRelease", map[string]any{"key": a.handle}, nil)
+	return a.sdk.release(ctx, "idKeyRelease", map[string]any{"key": a.handle})
 }
 
 // SignMessage signs UTF-8 text on chain with ML-DSA-65 over the off-chain message tag, the chain
