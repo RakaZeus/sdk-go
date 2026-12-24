@@ -66,13 +66,14 @@ const defaultFinalityInterval = 2 * time.Second
 
 // WaitFinal waits until the transaction (64 hexadecimal digits) is final on the network of c, asking
 // the relays of t and sleeping between two requests; the module holds the state of the wait and never
-// waits itself. It first reads the relay's configuration and holds it to the chain c pins, then asks
+// waits itself. It first reads the relays' configurations in order and holds each to the chain c pins,
+// skipping a relay of another chain, then asks
 // what the module names: the transaction in the pool, in its block, and the finalized height.
 // If a block lookup requires history v1, the module asks that same relay for its
 // options before retrying once. Sealed rows still need their own finalized flag.
 //
 // It returns when the transaction is final in a block, or when the wait ends without that
-// (FinalityResult.Reason), or with the error that ended it: a relay of another chain (WrongChain), an
+// (FinalityResult.Reason), or with the error that ended it: no relay serving the chain c pins (WrongChain), an
 // error of the node that repeating the request does not mend (Node, with its code in the details), a
 // transport failure as the transport reports it, or the context's error. A rate limit does not end it:
 // the same is asked again after the interval, or after the longer wait the relay named.
@@ -125,16 +126,65 @@ func (c *IDChain) WaitFinal(ctx context.Context, t *Transport, transaction strin
 		return rest(max(interval, named))
 	}
 
-	// The relay's configuration is read first and held to the chain. Every other relay a later
-	// request fails over to is held to the chain before its answer is used.
-	response, from, err := t.sendFrom(ctx, started.Request, nil)
-	for err != nil {
-		if err = limited(err); err != nil {
+	// The relays' configurations are read first, in order, and held to the chain: a relay of
+	// another chain is skipped, and the wait gives WrongChain only when no relay serves the chain.
+	// Every other relay a later request fails over to is held to the chain before its answer is used.
+	relays := t.Relays()
+	if len(relays) == 0 {
+		return FinalityResult{}, &Error{Code: "NodeUnavailable", Message: "profile has no relays"}
+	}
+	checked := map[string]bool{}
+	var step finalityStep
+	for {
+		var last error
+		var answer *NodeResponse
+		configured := false
+		for _, url := range relays {
+			got, err := t.attempt(ctx, url, started.Request)
+			if err != nil {
+				if ctx.Err() != nil {
+					return FinalityResult{}, ctx.Err()
+				}
+				switch errorCode(err) {
+				case "NodeUnavailable", "RateLimited":
+					last, answer = err, nil
+					continue
+				default:
+					return FinalityResult{}, err
+				}
+			}
+			if serverError(got) {
+				last = &Error{Code: "NodeUnavailable", Message: url + " answered the configuration with a server error"}
+				answer = &got
+				continue
+			}
+			step = finalityStep{}
+			if err := s.call(ctx, "idFinalityWaitConfigure", answerArgs(started.Handle, got), &step); err != nil {
+				if errorCode(err) == "WrongChain" {
+					last, answer = err, nil
+					continue
+				}
+				return FinalityResult{}, err
+			}
+			checked[url], configured = true, true
+			break
+		}
+		if configured {
+			break
+		}
+		if answer != nil {
+			// No relay served the chain and the last answer was a server error: the module
+			// names that failure, as it would have for the first relay alone.
+			step = finalityStep{}
+			if err := s.call(ctx, "idFinalityWaitConfigure", answerArgs(started.Handle, *answer), &step); err != nil {
+				return FinalityResult{}, err
+			}
+			break
+		}
+		if err := limited(last); err != nil {
 			return FinalityResult{}, err
 		}
-		response, from, err = t.sendFrom(ctx, started.Request, nil)
 	}
-	checked := map[string]bool{from: true}
 	gate := func(ctx context.Context, url string) error {
 		if checked[url] {
 			return nil
@@ -148,10 +198,6 @@ func (c *IDChain) WaitFinal(ctx context.Context, t *Transport, transaction strin
 		return nil
 	}
 	var history waitHistory
-	var step finalityStep
-	if err = s.call(ctx, "idFinalityWaitConfigure", answerArgs(started.Handle, response), &step); err != nil {
-		return FinalityResult{}, err
-	}
 	for {
 		switch step.Next {
 		case "final":
