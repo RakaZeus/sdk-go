@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -36,10 +37,12 @@ func finFixture(t testing.TB, name string) []byte {
 	return data
 }
 
-// finRoute is one answer of a route: a fixture (or, when it begins with "<", the page itself) and a status.
+// finRoute is one answer of a route: a fixture (or, when it begins with "<", the page itself), a status
+// and, after a rate limit, the Retry-After.
 type finRoute struct {
-	file   string
-	status int
+	file       string
+	status     int
+	retryAfter string
 }
 
 // finRelay serves the routes in turn (the last answer stays) and keeps the paths asked, in order.
@@ -67,6 +70,9 @@ func newFinRelay(t *testing.T, routes map[string][]finRoute) *finRelay {
 			relay.routes[r.URL.Path] = queue[1:]
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if next.retryAfter != "" {
+			w.Header().Set("Retry-After", next.retryAfter)
+		}
 		status := next.status
 		if status == 0 {
 			status = http.StatusOK
@@ -413,6 +419,107 @@ func TestFinalityCapabilitiesFollowTheRelaysConfigurationAndNothingElse(t *testi
 // A wait whose relay stops answering fails over to the next relay only after that relay's own
 // configuration was held to the chain: a relay of another genesis is skipped, and a relay of the
 // chain is asked for its configuration once.
+// The transport gives up on a relay that names a wait of more than a minute. The wait for finality
+// pauses instead, a minute at most, and asks the same again.
+func TestWaitFinalWaitsOutARateLimitForAMinuteAtMost(t *testing.T) {
+	s := testSDK(t)
+	const configuration, view = "/api/network/configuration", "/api/block/transaction"
+	limit := func(retryAfter string) finRoute {
+		return finRoute{file: "<html><body>Too Many Requests</body></html>", status: http.StatusTooManyRequests, retryAfter: retryAfter}
+	}
+	for _, test := range []struct {
+		name, route string
+		limits      []finRoute
+		interval    time.Duration
+		sleeps      []time.Duration
+	}{
+		{"an hour", view, []finRoute{limit("3600")}, time.Millisecond, []time.Duration{time.Minute}},
+		{"twice", view, []finRoute{limit("61"), limit("3600")}, 0, []time.Duration{time.Minute, time.Minute}},
+		{"longer than a clock can hold", view, []finRoute{limit("18446744073709551615")}, -1, []time.Duration{time.Minute}},
+		{"a longer interval of the caller", view, []finRoute{limit("3600")}, 5 * time.Minute, []time.Duration{5 * time.Minute}},
+		{"while the configuration is read", configuration, []finRoute{limit("3600")}, 0, []time.Duration{time.Minute}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			routes := map[string][]finRoute{
+				configuration: {{file: "network-configuration.answer.json"}},
+				view:          {{file: "block-transaction.enforced.answer.json"}},
+			}
+			routes[test.route] = append(slices.Clone(test.limits), routes[test.route]...)
+			relay := newFinRelay(t, routes)
+			chain, transport := finChain(t, s, relay)
+			var sleeps finSleeps
+			result, err := chain.WaitFinal(context.Background(), transport, finGenTx, FinalityWaitOptions{Block: &finGenesisBlock, Interval: test.interval, Sleep: sleeps.sleep})
+			if err != nil || !result.Final || result.Block != finGenesisBlock {
+				t.Fatalf("result %+v, error %v", result, err)
+			}
+			if !slices.Equal(sleeps.asked, test.sleeps) {
+				t.Fatalf("slept %v", sleeps.asked)
+			}
+			if asked := len(relay.asked()); asked != 2+len(test.limits) {
+				t.Fatalf("%d requests: %v", asked, relay.asked())
+			}
+		})
+	}
+}
+
+// With several relays the next one is asked first; the wait pauses once all of them are rate limited.
+func TestWaitFinalPausesOnlyOnceEveryRelayIsRateLimited(t *testing.T) {
+	s := testSDK(t)
+	limited := finRoute{file: "<html></html>", status: http.StatusTooManyRequests, retryAfter: "3600"}
+	relayOf := func(views ...finRoute) *finRelay {
+		return newFinRelay(t, map[string][]finRoute{
+			"/api/network/configuration": {{file: "network-configuration.answer.json"}},
+			"/api/block/transaction":     views,
+		})
+	}
+	first, second := relayOf(limited), relayOf(limited, finRoute{file: "block-transaction.enforced.answer.json"})
+	profile := NewIDDevnet(IDDevnetOptions{Relays: []string{first.URL + "/api", second.URL + "/api"}, ChainID: "27668", GenesisHash: finGenesis})
+	chain, err := s.LoadIDChain(context.Background(), profile, idNetwork(t, "iceroot-devnet", finGenesis))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = chain.Release(context.Background()) })
+	transport, err := s.NewTransport(context.Background(), profile, TransportOptions{MinInterval: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sleeps finSleeps
+	result, err := chain.WaitFinal(context.Background(), transport, finGenTx, FinalityWaitOptions{Block: &finGenesisBlock, Sleep: sleeps.sleep})
+	if err != nil || !result.Final {
+		t.Fatalf("result %+v, error %v", result, err)
+	}
+	if !slices.Equal(sleeps.asked, []time.Duration{time.Minute}) {
+		t.Fatalf("slept %v", sleeps.asked)
+	}
+	for _, relay := range []*finRelay{first, second} {
+		if got := relay.asked(); !slices.Equal(got, []string{"/network/configuration", "/block/transaction", "/block/transaction"}) {
+			t.Fatalf("asked %v", got)
+		}
+	}
+}
+
+// A pause for a rate limit ends with the context, as every other pause.
+func TestWaitFinalEndsWithTheContextWhileARateLimitIsWaitedOut(t *testing.T) {
+	s := testSDK(t)
+	relay := newFinRelay(t, map[string][]finRoute{
+		"/api/network/configuration": {{file: "network-configuration.answer.json"}},
+		"/api/block/transaction":     {{file: "<html></html>", status: http.StatusTooManyRequests, retryAfter: "3600"}},
+	})
+	chain, transport := finChain(t, s, relay)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sleep := func(ctx context.Context, _ time.Duration) error {
+		cancel()
+		return ctx.Err()
+	}
+	if _, err := chain.WaitFinal(ctx, transport, finGenTx, FinalityWaitOptions{Block: &finGenesisBlock, Sleep: sleep}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("error %v", err)
+	}
+	if asked := relay.asked(); len(asked) != 2 {
+		t.Fatalf("asked %v", asked)
+	}
+}
+
 func TestWaitFinalHoldsAFailoverRelayToTheChain(t *testing.T) {
 	s := testSDK(t)
 	failing := func() map[string][]finRoute {
@@ -501,6 +608,27 @@ func TestWaitFinalRequiresTheSealedRowsOwnFinality(t *testing.T) {
 				checkHistoryRefusal(t, err, tc.refusal)
 			}
 		})
+	}
+}
+
+// A rate limit while the wait reads the relay's options pauses it, and the options are asked again.
+func TestWaitFinalAsksForTheOptionsAgainAfterARateLimit(t *testing.T) {
+	block, rows := historyBlock(t, "mixed")
+	chain, tr, _ := newHistoryReplay(t,
+		historyExchange{"one.example", "/network/configuration", false, 200, finFixture(t, "network-configuration.answer.json")},
+		historyExchange{"one.example", "/block/transaction", false, 400, historyFixture(t, "error-history-version-required")},
+		historyExchange{"one.example", "/network/options", false, 429, nil},
+		historyExchange{"one.example", "/network/options", false, 200, historyFixture(t, "options.history.relay")},
+		historyExchange{"one.example", "/block/transaction", true, 429, nil},
+		historyExchange{"one.example", "/block/transaction", true, 200, historyFixture(t, "block-transaction.sealed-unknown-size")},
+	)
+	var sleeps finSleeps
+	result, err := chain.WaitFinal(t.Context(), tr, rows[1].TransactionIdentifier.Hash, FinalityWaitOptions{Block: &block, Sleep: sleeps.sleep})
+	if err != nil || !result.Final || result.Block != block {
+		t.Fatalf("result %+v %v", result, err)
+	}
+	if two := 2 * time.Second; !slices.Equal(sleeps.asked, []time.Duration{two, two, two, two}) {
+		t.Fatalf("slept %v", sleeps.asked)
 	}
 }
 
