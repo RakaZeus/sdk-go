@@ -122,6 +122,7 @@ func TestDifferential(t *testing.T) {
 	// A chain that is not the one the profile pins is refused alike.
 	compare("idChainLoad", map[string]any{"profile": NewIDDevnet(IDDevnetOptions{Relays: p.API.Relays, ChainID: "1"}), "network": network})
 	compare("profile", map[string]any{"profile": p})
+	compareHistoryWait(t, p, compare)
 	type keyAnswer struct {
 		Handle    uint32 `json:"handle"`
 		PublicKey string `json:"publicKey"`
@@ -225,14 +226,18 @@ func TestDifferential(t *testing.T) {
 		records = records[:1+rng.IntN(len(records))]
 		snapshot["records"] = records
 		snapshot["height"] = fmt.Sprint(5000000 + rng.IntN(1000000))
-		for _, item := range records {
+		ranks := rng.Perm(max(110, len(records)))
+		for j, item := range records {
 			r := item.(map[string]any)
-			r["rank"] = 1 + rng.IntN(110)
+			r["rank"] = 1 + ranks[j]
 			r["seatedDaysInWindow"] = rng.IntN(31)
 			assigned := 1 + rng.IntN(10000)
 			r["production"] = map[string]any{"forged": assigned - rng.IntN(assigned/10+1), "assigned": assigned}
 			r["payouts"] = map[string]any{"perUnitWeight": fmt.Sprint(1 + rng.Uint64()%100000000000), "intervals": 30}
 			r["penalties"] = map[string]any{"jailedInWindow": rng.IntN(50) == 0, "equivocationInWindow": rng.IntN(70) == 0, "ever": rng.IntN(15) == 0}
+		}
+		if i%50 == 0 && len(records) >= 2 {
+			records[1].(map[string]any)["rank"] = records[0].(map[string]any)["rank"]
 		}
 		snap, _ := json.Marshal(snapshot)
 		mode := modes[rng.IntN(4)]
@@ -248,4 +253,43 @@ func TestDifferential(t *testing.T) {
 		t.Fatal("all random vote requests failed")
 	}
 	t.Logf("10000 vote snapshots, %d selections, %d total byte-identical calls", successes, calls)
+}
+
+// Drive the native and WASI handles through the same options refresh. Compare
+// every request and transition, including the sealed transaction's result.
+func compareHistoryWait(t *testing.T, profile Profile, compare func(string, map[string]any) json.RawMessage) {
+	t.Helper()
+	block, rows := historyBlock(t, "mixed")
+	start := compare("idFinalityWaitStart", map[string]any{
+		"profile": profile, "network": "iceroot-devnet", "block": block, "transaction": rows[1].TransactionIdentifier.Hash,
+	})
+	var wait struct{ Handle uint32 }
+	if err := json.Unmarshal(start, &wait); err != nil || wait.Handle == 0 {
+		t.Fatalf("wait: %s %v", start, err)
+	}
+	compare("idFinalityWaitConfigure", answerArgs(wait.Handle, NodeResponse{Status: 200, Body: string(finFixture(t, "network-configuration.answer.json"))}))
+	var result finalityStep
+	for _, step := range []struct {
+		path, fixture string
+		status        uint16
+	}{
+		{"/block/transaction", "error-history-version-required", 400},
+		{"/network/options", "options.history.relay", 200},
+		{"/block/transaction", "block-transaction.sealed-unknown-size", 200},
+	} {
+		var request NodeRequest
+		raw := compare("idFinalityWaitRequest", map[string]any{"wait": wait.Handle})
+		if err := json.Unmarshal(raw, &request); err != nil || request.Target != step.path {
+			t.Fatalf("expected %s, got %s", step.path, raw)
+		}
+		response := NodeResponse{Status: step.status, Body: string(historyFixture(t, step.fixture))}
+		if err := json.Unmarshal(compare("idFinalityWaitFeed", answerArgs(wait.Handle, response)), &result); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if result.Next != "final" || result.Block == nil || *result.Block != block {
+		t.Fatalf("sealed result %+v", result)
+	}
+	compare("idFinalityWaitRelease", map[string]any{"wait": wait.Handle})
+	t.Log("sealed history requests and finality transitions match native Rust")
 }

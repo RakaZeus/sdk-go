@@ -68,6 +68,8 @@ const defaultFinalityInterval = 2 * time.Second
 // the relays of t and sleeping between two requests; the module holds the state of the wait and never
 // waits itself. It first reads the relay's configuration and holds it to the chain c pins, then asks
 // what the module names: the transaction in the pool, in its block, and the finalized height.
+// If a block lookup requires history v1, the module asks that same relay for its
+// options before retrying once. Sealed rows still need their own finalized flag.
 //
 // It returns when the transaction is final in a block, or when the wait ends without that
 // (FinalityResult.Reason), or with the error that ended it: a relay of another chain (WrongChain), an
@@ -125,6 +127,7 @@ func (c *IDChain) WaitFinal(ctx context.Context, t *Transport, transaction strin
 		checked[url] = true
 		return nil
 	}
+	var history waitHistory
 	var step finalityStep
 	if err = s.call(ctx, "idFinalityWaitConfigure", answerArgs(started.Handle, response), &step); err != nil {
 		return FinalityResult{}, err
@@ -155,7 +158,7 @@ func (c *IDChain) WaitFinal(ctx context.Context, t *Transport, transaction strin
 		if err = s.call(ctx, "idFinalityWaitRequest", map[string]any{"wait": started.Handle}, &request); err != nil {
 			return FinalityResult{}, err
 		}
-		if response, _, err = t.sendFrom(ctx, request, gate); err != nil {
+		if response, err = history.send(ctx, t, request, gate); err != nil {
 			return FinalityResult{}, err
 		}
 		step = finalityStep{}
@@ -178,6 +181,50 @@ func (c *IDChain) WaitFinal(ctx context.Context, t *Transport, transaction strin
 				return FinalityResult{}, err
 			}
 		}
+	}
+}
+
+// A wait can look up only one block and transaction pair. If that block
+// disappears it returns to the pool and ends at locate. Keep the module's
+// original request for failover, and any negotiated request only for the
+// relay that advertised it. The module decides when to refresh or retry.
+type waitHistory struct {
+	plain     NodeRequest
+	versioned map[string]NodeRequest
+	from      string
+	refresh   bool
+}
+
+func (h *waitHistory) send(ctx context.Context, t *Transport, request NodeRequest, gate func(context.Context, string) error) (NodeResponse, error) {
+	switch request.Target {
+	case "/network/options":
+		spent := true
+		response, err := t.attemptRead(ctx, h.from, request, &spent)
+		h.refresh = err == nil && response.Status == 200
+		return response, err
+	case "/block/transaction":
+		if h.refresh {
+			h.refresh = false
+			h.versioned[h.from] = request
+			spent := true
+			return t.attemptRead(ctx, h.from, request, &spent)
+		}
+		if h.versioned == nil {
+			h.plain = request
+			h.versioned = make(map[string]NodeRequest)
+		}
+		response, from, err := t.tryRelays(ctx, gate, false, func(url string) (NodeResponse, bool, error) {
+			query, ok := h.versioned[url]
+			if !ok {
+				query = h.plain
+			}
+			return t.attemptOnce(ctx, url, query, nil)
+		})
+		h.from = from
+		return response, err
+	default:
+		response, _, err := t.sendFrom(ctx, request, gate)
+		return response, err
 	}
 }
 

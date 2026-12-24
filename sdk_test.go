@@ -123,6 +123,37 @@ func TestIDProfile(t *testing.T) {
 	_ = chain.Release(ctx)
 }
 
+func TestLoadIDChainRefusesMalformedNetwork(t *testing.T) {
+	ctx := t.Context()
+	s := testSDK(t)
+	profile := IDDevnet("http://127.0.0.1:4003/api")
+	valid := idNetwork(t, "iceroot-devnet", idGenesis)
+
+	cases := []struct {
+		name string
+		raw  json.RawMessage
+	}{
+		{"nil", nil},
+		{"empty slice", []byte{}},
+		{"whitespace", []byte("   ")},
+		{"html", []byte("<html><body>502</body></html>")},
+		{"truncated", []byte(`{"name":"iceroot-devnet"`)},
+		{"array", []byte("[]")},
+		{"string", []byte(`"iceroot-devnet"`)},
+		{"empty object", []byte("{}")},
+		{"trailing object", append(bytes.Clone(valid), []byte(" {}")...)},
+		{"duplicate key", bytes.Replace(valid, []byte("{"), []byte(`{"chainId":1,`), 1)},
+		{"escaped duplicate key", bytes.Replace(valid, []byte("{"), []byte(`{"hr\u0070":"ice",`), 1)},
+		{"non-utf8", []byte("{\"name\":\"\xff\"}")},
+	}
+	for _, c := range cases {
+		_, err := s.LoadIDChain(ctx, profile, c.raw)
+		if errorCode(err) != "InvalidNetwork" {
+			t.Errorf("LoadIDChain(%s): got %T (%v), want *Error InvalidNetwork", c.name, err, err)
+		}
+	}
+}
+
 func TestMemoryAndConcurrency(t *testing.T) {
 	s := testSDK(t)
 	ctx := context.Background()

@@ -73,10 +73,14 @@ type IDChain struct {
 }
 
 // LoadIDChain reads the network description network (the network.json text) for p, an IceRoot
-// profile such as IDDevnet. A malformed description is InvalidNetwork; a chain that is not the
+// profile such as IDDevnet. A malformed description (not a single UTF-8 JSON object with unique
+// top-level fields, or failing the network rules) is InvalidNetwork; a chain that is not the
 // one p pins is ChainMismatch. A chain id or genesis hash that p leaves unpinned is pinned to the
 // description's, for the relays and the finality sessions opened on the chain.
 func (s *SDK) LoadIDChain(ctx context.Context, p Profile, network json.RawMessage) (*IDChain, error) {
+	if err := checkNetworkObject(network); err != nil {
+		return nil, err
+	}
 	var out struct {
 		Handle  uint32  `json:"handle"`
 		Summary IDChain `json:"summary"`

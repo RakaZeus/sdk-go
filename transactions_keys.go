@@ -208,7 +208,8 @@ func (c *IDChain) PlanSigners(ctx context.Context, details json.RawMessage, keys
 // introduces. The members present must be exactly the ones given. A failure is InvalidSignature.
 // configuration is the relay's /network/configuration body, or nil to read the transaction with
 // every switch of the asset release on. It is the check that a transaction made on another device
-// is the one its keys signed, before it is submitted.
+// is the one its keys signed, before it is submitted. Never pass a history row's Unsigned
+// bytes here. Use VerifyNodeTransaction when the source is a node answer.
 func (c *IDChain) VerifyTransaction(ctx context.Context, signed []byte, configuration json.RawMessage, signers ...IDSigner) error {
 	keys, err := signingKeys(c.sdk, signers)
 	if err != nil {
@@ -219,4 +220,14 @@ func (c *IDChain) VerifyTransaction(ctx context.Context, signed []byte, configur
 		args["configuration"] = configuration
 	}
 	return c.sdk.call(ctx, "idTransactionVerify", args, nil)
+}
+
+// VerifyNodeTransaction checks the signed bytes of a node answer with VerifyTransaction.
+// A sealed transaction has no witness to check and returns SealedTransaction.
+func (c *IDChain) VerifyNodeTransaction(ctx context.Context, transaction IDNodeTransaction, configuration json.RawMessage, signers ...IDSigner) error {
+	raw, err := transaction.signedBytes()
+	if err != nil {
+		return err
+	}
+	return c.VerifyTransaction(ctx, raw, configuration, signers...)
 }

@@ -19,13 +19,19 @@ also accepts an HTTP client and request headers. A supplied `*http.Client` is us
 follows no redirect, whatever its `CheckRedirect` says, and an answer that came from another URL
 than the one asked (a doer of another type that followed a redirect itself) is refused as a
 redirect. `Transport.Send` does not check which chain a relay serves: that is for the caller, from
-the answers, as is the order in which uncertain submissions are retried (a transport failure after a transaction
-was sent can mean uncertain acceptance, so look the transaction up before sending it again).
+the answers, as is checking or retrying uncertain submissions. For `/transaction/submit`,
+`Transport.Send` moves to the next relay only when no connection could be established or the relay
+stays rate limited (HTTP 429), returning any other failure or server error answer immediately so an
+uncertain submission is not sent to another relay (look the transaction up or re-send the same
+signed bytes before making a new one).
 
 The transport keeps the core's bounds (`transportLimits`), as its Rust and TypeScript clients do.
 A relay is unavailable for a request when it cannot be reached, when it answers with a redirect,
 which is never followed, or with a server error (HTTP 5xx), when it declares or sends an answer
-longer than 8 MiB, or when it stays rate limited. The next relay is then asked. `IDRelay` and
+longer than 8 MiB, or when it stays rate limited. Reads then ask the next relay; `IDRelay.Submit`
+(and direct `IDRelay.Read` or `IDRelay.Raw` calls with `"submit"`, as well as `/transaction/submit`
+through `Transport.Send`) follow the stricter rule below.
+`IDRelay` and
 `IDChain.WaitFinal` hold every relay they fail over to to the chain first, by that relay's own
 `/network/configuration`, once: a relay that serves another chain, even one of the same network name,
 is skipped and its answers are never used. When no other relay
@@ -62,7 +68,10 @@ between two requests (`FinalityWaitOptions.Interval`, two seconds by default) an
 with the context. The relay's configuration is read first and held to the chain, and a relay of
 another chain is `WrongChain`. Then the module names what to ask: the transaction in the pool, in its
 block (`/block/transaction`), and the finalized height (`/network/status`). Only the transaction's own
-view, read in its block, makes it final; the finalized height only says when to read it again.
+view, read in its block, makes it final. The finalized height only says when to read it again.
+If a block lookup needs history v1, the wait asks the responding relay for its options and
+retries there once if supported. A sealed row must itself say `finalized: true`.
+A decode error or an unresolved refusal ends the wait with an error.
 
 It returns a `FinalityResult`: `Final` with the `Block`, or the `Reason` the wait ended without that:
 `FinalityNotEnforced` (the network does not enforce finality) or `FinalityBlockUnknown`. The relay has
@@ -70,7 +79,9 @@ no route from a transaction's id to its block, and the Go package has no client 
 transaction the pool let go of before its block was known ends the wait with `FinalityBlockUnknown`:
 look the block up in an indexer and start again with `FinalityWaitOptions.Block`. An error that
 repeating the request does not mend is returned with its code (`Node`, with the node's own code in the
-details); a node that is syncing or unavailable is asked again. The flag is the relay's word, not a
+details, or `BadResponse` when an error code disagrees with the HTTP status); a node that is syncing,
+unavailable, or holding with `upgrade_required` is asked again, and so is a relay whose web server
+answers HTTP 502, 503 or 504 with a page of its own. The flag is the relay's word, not a
 proof.
 
 The Go package types no more of the finality routes than this wait needs. The figures of
@@ -87,16 +98,84 @@ exactly when the answer says the rules are enforced. For now it is read from the
 to the chain the profile pins (a relay of another chain is `WrongChain`) and returns an `IDRelay`.
 A profile that pins only the chain id, or nothing, takes the identity of the network file given to
 `LoadIDChain`, genesis hash included, so the first relay is held to it too.
-`IDRelay.Configuration` is the raw answer. `IDRelay.DraftOptions(ctx, transport, options)` adds the
-configuration and the network fees to the options of a draft, so that the draft follows the milestone
-in force (the asset release's switches, fee floors and limits) as the node does.
+`IDRelay.Configuration` is the raw answer from `ConnectRelay`. `IDRelay.DraftOptions(ctx, transport, options)`
+reads the relay's current `/network/configuration` and `/network/fees` on each call and adds them
+to the options of a draft, so that the draft follows the milestone in force (the asset release's
+switches, fee floors and limits) as the node does; `IDRelay.TimeLockWindow` likewise reads the
+current `/network/configuration` and `/network/status`.
 
 `IDRelay.Read(ctx, transport, operation, args)` prepares one of the node's operations in the module,
 sends it through the transport (so the relay list, pacing and backoff above apply), and returns the
-answer decoded and checked: the stamp of its block, the chain, the shape of its fields. `Raw` also
-returns the body as it was sent. The typed reads are `AccountDetails` (nonce, pool nonce, name, the
+answer decoded and checked: the stamp of its block, the chain, the shape of its fields, page bounds,
+spendable balance currencies, asset list filters, and error code status parity. `Raw` also
+returns the body as it was sent. Once `IDRelay.Release` has been called, further reads fail with
+`InvalidArgument` without sending a request. Paged reads accept `IDPage` (or a `page` map whose
+omitted `offset` defaults to `0` and omitted `limit` defaults to `100` in the core; explicit
+`limit: 0` is refused). The typed reads are `AccountDetails` (nonce, pool nonce, name, the
 account's authentication record, which `PlanSigners` reads), `AccountLocks` (the open locks of an
-account, by role and kind, a page at a time) and `Lock`. `Submit` sends 1 to 40 signed transactions
-and returns the node's verdict for each: accepted, broadcast, excess and invalid (with a refusal
-reason). A transport failure after the request was sent can mean the transaction was accepted: look it
-up (`mempoolTransaction`, `blockTransaction`) before sending it again.
+account, by role and kind, a page at a time) and `Lock` (missing locks report `lock_not_found` via
+`(*Error).NodeDetails`); typed answer structs (`IDNetworkStatus`, `IDReceivedAnswer`,
+`IDValidatorAnswer`, `IDValidatorPage`, `IDRoundAnswer`, `IDValidatorRounds`,
+`IDValidatorSnapshotAnswer`, `IDIndexerStatus`) decode extended fields and leave omitted fields
+`nil`. `Submit` sends 1 to 40 signed transactions and returns one verdict for each: accepted,
+broadcast, excess (allowing repeated hashes under pool limits) and invalid (with a refusal
+reason). An entry in `invalid` with the refusal `already_in_pool` or `already_confirmed` means
+that transaction was already accepted into the mempool or confirmed on chain: do not treat it as
+not sent or build a replacement transaction at the next nonce. `Submit` (and direct `Read` or
+`Raw` calls with `"submit"`) asks the next relay only when the current relay certainly did not take
+the transactions: no connection could be established (a dial or DNS lookup error before any
+response), the relay serves another chain, or it stays rate limited (HTTP 429). Any other failure
+(a lost connection, a server error such as the node's `unavailable`, a redirect, an oversized or
+unreadable answer, or an error from a custom `HTTPDoer` that does not prove dialing failed) is
+returned at once because the outcome is unknown: look the transactions up (`mempoolTransaction`,
+`blockTransaction`) or re-send the same signed transactions before creating a new one. Reads keep
+their failover across relays.
+
+## Transaction history v1
+
+Sealing is not active on any network. A relay advertises history formats through
+`/network/options`. The configuration used for chain identity and fee rules does
+not select a history format.
+
+```go
+if _, err := relay.Read(ctx, transport, "networkOptions", nil); err != nil {
+    return err
+}
+answer, err := relay.Read(ctx, transport, "blockTransaction", map[string]any{
+    "block": block, "transaction": hash, "includeRaw": true,
+})
+if err != nil {
+    return err
+}
+tx, err := iceroot.ParseNodeTransaction(answer)
+if err != nil {
+    return err
+}
+activity, err := chain.NodeActivity(ctx, tx, relay.Configuration, viewer)
+```
+
+Each checked relay keeps its own options in memory. `block` and `blockTransaction`
+send `history_version: 1` only when that relay lists 1 in `history_versions`. The
+optional argument `historyVersion` (also accepted as `history_version`) must be
+the number 1 and follows the same rule. Pool reads always omit the field.
+
+If a lookup or an entire block needs negotiation, the relay returns HTTP 400,
+code 1000, with `history_version_required` for `history_version`. The SDK refreshes
+options on that URL and retries once if advertised. Each request is paced. A
+read that already retried after HTTP 429 does not start a history refresh.
+Neither the refresh nor its retry starts another backoff sequence. An
+`unknown_field` refusal clears that relay's history version and returns immediately.
+Inspect the `refusal` and `field` members of `Error.Details` on a `Node` error.
+
+Read each row's `Metadata.WitnessStatus`. It is empty for the original response
+format, `"full"` for a negotiated transaction with its witness, or `"sealed"`
+when the original witness is gone. A sealed transaction has no signed bytes
+even with `includeRaw`. Its `Size` is nil if the original length is unknown.
+`Unsigned`, `WitnessDigest` and an optional `CarriedKey` describe the history
+record. Never submit or verify `Unsigned` as a signed transaction.
+
+`DecodeNodeTransaction` and `VerifyNodeTransaction` return `SealedTransaction`
+for a sealed row. `NodeActivity` can still display its body, including the
+amounts credited by lock operations. For block-level rewards and
+protocol-level funding (`DONATION` operations), check `tx.IsBlockLevel()` and
+read `tx.Operations` directly.

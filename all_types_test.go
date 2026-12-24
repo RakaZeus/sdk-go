@@ -527,6 +527,103 @@ func TestAllTypesSwap(t *testing.T) {
 	}
 }
 
+func TestReadOfferBytesRefusesForgedCarriedKey(t *testing.T) {
+	e := newTNEnv(t)
+	ctx := t.Context()
+	victim, other := e.account("forged offer victim"), e.account("forged offer other")
+	asset := strings.Repeat("b2", 32)
+	victimTerms := IDOfferTerms{
+		Maker: victim.Address, Give: IDOfferSide{Asset: asset, Amount: "500"},
+		Want: IDOfferSide{Asset: tnRoot, Amount: "9000"}, ExpiryHeight: 5000, MakerNonce: 4,
+	}
+	victimOffer, err := e.chain.DraftOffer(ctx, victimTerms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer victimOffer.Release(ctx)
+
+	// Control 1: an offer carrying the maker's own key reads back and verifies with nil keys.
+	victimSigned, err := victimOffer.Sign(ctx, true, IDSigner{Account: victim})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer victimSigned.Release(ctx)
+	readCarried, err := e.chain.ReadOfferBytes(ctx, victimSigned.Bytes)
+	if err != nil {
+		t.Fatalf("maker carried-key offer: %v", err)
+	}
+	defer readCarried.Release(ctx)
+	if !readCarried.Summary.CarriedKey || readCarried.Summary.Maker != victim.Address {
+		t.Fatalf("maker carried-key summary: %+v", readCarried.Summary)
+	}
+	if err = readCarried.Verify(ctx, nil, nil); err != nil {
+		t.Fatalf("maker carried-key verify: %v", err)
+	}
+
+	// Control 2: an offer without a carried key reads back and verifies against the maker's key.
+	keyless, err := victimOffer.Sign(ctx, false, IDSigner{Account: victim})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer keyless.Release(ctx)
+	readKeyless, err := e.chain.ReadOfferBytes(ctx, keyless.Bytes)
+	if err != nil {
+		t.Fatalf("keyless offer: %v", err)
+	}
+	defer readKeyless.Release(ctx)
+	if readKeyless.Summary.CarriedKey {
+		t.Fatalf("keyless offer carried a key: %+v", readKeyless.Summary)
+	}
+	if err = readKeyless.Verify(ctx, victim, nil); err != nil {
+		t.Fatalf("keyless verify: %v", err)
+	}
+
+	// Assemble offer bytes naming victim as maker, carrying other's public key, and signed by other
+	// over victim's offer payload. The swap offer body is 141 unsigned bytes followed by the witness.
+	otherTerms := victimTerms
+	otherTerms.Maker = other.Address
+	otherOffer, err := e.chain.DraftOffer(ctx, otherTerms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer otherOffer.Release(ctx)
+	otherSigned, err := otherOffer.Sign(ctx, true, IDSigner{Account: other})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer otherSigned.Release(ctx)
+	otherWitness, err := victimOffer.Witness(ctx, 0, other, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgedSig := mustHex(t, otherWitness.Signature)
+	if len(victimSigned.Bytes) <= 141 || len(otherSigned.Bytes) <= 141+len(forgedSig) {
+		t.Fatalf("unexpected offer byte lengths: victim=%d other=%d sig=%d", len(victimSigned.Bytes), len(otherSigned.Bytes), len(forgedSig))
+	}
+	forged := make([]byte, len(otherSigned.Bytes))
+	copy(forged[:141], victimSigned.Bytes[:141])
+	copy(forged[141:], otherSigned.Bytes[141:])
+	copy(forged[len(forged)-len(forgedSig):], forgedSig)
+
+	if _, err = e.chain.ReadOfferBytes(ctx, forged); errorCode(err) != "BuildRefused" || problemOf(err) != "offer-maker" {
+		t.Fatalf("ReadOfferBytes on mismatched carried key: got %v (code=%q problem=%q), want BuildRefused problem=offer-maker", err, errorCode(err), problemOf(err))
+	}
+
+	// The same mismatched carried-key witness in an offer file is refused with offer-maker too.
+	var fileObj map[string]any
+	if err = json.Unmarshal([]byte(victimSigned.File), &fileObj); err != nil {
+		t.Fatal(err)
+	}
+	fileObj["witness"] = hex.EncodeToString(forged[141:])
+	forgedFile, err := json.Marshal(fileObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = e.chain.ReadOffer(ctx, string(forgedFile)); errorCode(err) != "BuildRefused" || problemOf(err) != "offer-maker" {
+		t.Fatalf("ReadOffer on mismatched carried key: got %v (code=%q problem=%q), want BuildRefused problem=offer-maker", err, errorCode(err), problemOf(err))
+	}
+}
+
 func TestAllTypesFollowTheMilestone(t *testing.T) {
 	// A network whose switches are off refuses the operations of the asset release as the node does,
 	// before anything is signed.
@@ -558,4 +655,125 @@ func TestAllTypesFollowTheMilestone(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = d.Release(ctx)
+}
+
+func errorField(err error) string {
+	var e *Error
+	if !asError(err, &e) {
+		return ""
+	}
+	var details struct {
+		Field string `json:"field"`
+	}
+	if json.Unmarshal(e.Details, &details) != nil {
+		return ""
+	}
+	return details.Field
+}
+
+func TestDraftsRefuseNonUTF8Text(t *testing.T) {
+	e := newTNEnv(t)
+	ctx := t.Context()
+	alice, bob := e.account("utf8 alice"), e.account("utf8 bob")
+	sign := IDSigner{Account: alice}
+	asset := strings.Repeat("a1", 32)
+
+	// Valid UTF-8, including an explicit U+FFFD, survives drafting, signing and decoding unchanged.
+	for i, memo := range []string{"invoice caf\u00e9 7", "invoice \ufffd 7"} {
+		draft := e.mustDraft(e.chain.DraftTransfer(ctx, alice.Address, uint64(5+i), []IDRecipient{{Address: bob.Address, Amount: "10"}}, e.withMemo(memo)))
+		read, _ := e.finish(draft, "transfer", sign)
+		if read.Memo != memo {
+			t.Fatalf("transfer memo %q decoded as %q", memo, read.Memo)
+		}
+	}
+	exitMemo := "ethereum:0xabc caf\u00e9"
+	exitDraft := e.mustDraft(e.chain.DraftAssetExit(ctx, alice.Address, 7, asset, "3", e.withMemo(exitMemo)))
+	if read, _ := e.finish(exitDraft, "asset-exit", sign); read.Memo != exitMemo {
+		t.Fatalf("exit memo %q decoded as %q", exitMemo, read.Memo)
+	}
+	for i, name := range []string{"caf\u00e9 coin", "coin \ufffd"} {
+		draft := e.mustDraft(e.chain.DraftAssetCreate(ctx, alice.Address, uint64(8+i), IDAssetSpec{
+			Name: name, Symbol: "GOLD", Decimals: 6, Supply: "1000000",
+		}, e.opts()))
+		read, _ := e.finish(draft, "asset-create", sign)
+		var op struct {
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(read.Operation, &op); err != nil || op.Name != name {
+			t.Fatalf("asset name %q decoded as %q (err=%v)", name, op.Name, err)
+		}
+	}
+
+	// Non-UTF-8 memos and asset names are refused before JSON encoding, with field details.
+	badTexts := []string{"invoice caf\xe9 7", "invoice caf\xc3", "\xff", "   \xff"}
+	for _, bad := range badTexts {
+		if _, err := e.chain.DraftTransfer(ctx, alice.Address, 10, []IDRecipient{{Address: bob.Address, Amount: "10"}}, e.withMemo(bad)); errorCode(err) != "InvalidArgument" || errorField(err) != "memo" {
+			t.Fatalf("DraftTransfer(%q): got %v (code=%q field=%q), want InvalidArgument field=memo", bad, err, errorCode(err), errorField(err))
+		}
+		if _, err := e.chain.DraftAssetExit(ctx, alice.Address, 10, asset, "3", e.withMemo(bad)); errorCode(err) != "InvalidArgument" || errorField(err) != "memo" {
+			t.Fatalf("DraftAssetExit(%q): got %v (code=%q field=%q), want InvalidArgument field=memo", bad, err, errorCode(err), errorField(err))
+		}
+		if _, err := e.chain.DraftAssetCreate(ctx, alice.Address, 10, IDAssetSpec{
+			Name: "Valid Coin", Symbol: "GOLD", Decimals: 6, Supply: "1000000",
+		}, e.withMemo(bad)); errorCode(err) != "InvalidArgument" || errorField(err) != "memo" {
+			t.Fatalf("DraftAssetCreate memo(%q): got %v (code=%q field=%q), want InvalidArgument field=memo", bad, err, errorCode(err), errorField(err))
+		}
+		if _, err := e.chain.DraftAssetCreate(ctx, alice.Address, 10, IDAssetSpec{
+			Name: bad, Symbol: "GOLD", Decimals: 6, Supply: "1000000",
+		}, e.opts()); errorCode(err) != "InvalidArgument" || errorField(err) != "asset name" {
+			t.Fatalf("DraftAssetCreate name(%q): got %v (code=%q field=%q), want InvalidArgument field=asset name", bad, err, errorCode(err), errorField(err))
+		}
+	}
+
+	// RehearseTransfer refuses non-UTF-8 memos through DraftTransfer with InvalidArgument.
+	pin, offlineNet := offlineNetwork()
+	offlineChain, err := e.s.LoadIDOfflineChain(ctx, pin, offlineNet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer offlineChain.Release(ctx)
+	seed := sha256.Sum256([]byte("heartwood ac vector seed/account/alice"))
+	const pool = "ice1lmuvnjt6f7v7a527zyrt43nj3d4m9u248nnwcjktj0tkn3xfk47qx6wc85"
+	if _, err := offlineChain.RehearseTransfer(ctx, IDOfflineTransfer{
+		Sender: pool, Nonce: 1, Outputs: []IDRecipient{{Address: pool, Amount: "1"}}, Memo: "invoice caf\xe9 7",
+	}, seed[:]); errorCode(err) != "InvalidArgument" || errorField(err) != "memo" {
+		t.Fatalf("RehearseTransfer non-UTF-8 memo: got %v (code=%q field=%q), want InvalidArgument field=memo", err, errorCode(err), errorField(err))
+	}
+
+	// Other signed text inputs are also refused when given non-UTF-8 bytes.
+	if _, err := e.chain.DraftAssetMetadataUpdate(ctx, alice.Address, 10, asset, &IDAssetMetadata{
+		URI: "https://example.org/caf\xe9.json", ContentHash: strings.Repeat("ab", 32),
+	}, e.opts()); err == nil {
+		t.Fatal("DraftAssetMetadataUpdate accepted non-UTF-8 URI")
+	}
+	if _, err := e.chain.DraftNameRegister(ctx, alice.Address, 10, "caf\xe9", e.opts()); err == nil {
+		t.Fatal("DraftNameRegister accepted non-UTF-8 name")
+	}
+	if _, err := e.chain.DraftNameAuthorization(ctx, IDNameAuthorizationRequest{
+		Name: "caf\xe9", Holder: alice.Address, Claimant: bob.Address, HolderNonce: 1, Expiry: 100,
+	}); err == nil {
+		t.Fatal("DraftNameAuthorization accepted non-UTF-8 name")
+	}
+	if _, err := alice.SignMessage(ctx, e.chain, []byte("caf\xe9")); errorCode(err) != "InvalidArgument" {
+		t.Fatalf("SignMessage non-UTF-8: got %v, want InvalidArgument", err)
+	}
+	if _, err := alice.SignSignIn(ctx, e.chain, "IceRoot Validator Portal sign-in\ncaf\xe9", idOrigin, idNow); err == nil {
+		t.Fatal("SignSignIn accepted non-UTF-8 message")
+	}
+
+	// Refusal happens before encoding or calling the module (even on a closed SDK).
+	closedSDK, err := New(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedChain := idChain(t, closedSDK, "iceroot-devnet", idGenesis)
+	if err := closedSDK.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := closedChain.DraftTransfer(ctx, alice.Address, 1, []IDRecipient{{Address: bob.Address, Amount: "1"}}, IDDraftOptions{Memo: "caf\xe9"}); errorCode(err) != "InvalidArgument" || errorField(err) != "memo" {
+		t.Fatalf("closed SDK DraftTransfer non-UTF-8 memo: got %v, want InvalidArgument field=memo", err)
+	}
+	if _, err := closedChain.DraftAssetCreate(ctx, alice.Address, 1, IDAssetSpec{Name: "caf\xe9", Symbol: "GOLD", Supply: "1"}, IDDraftOptions{}); errorCode(err) != "InvalidArgument" || errorField(err) != "asset name" {
+		t.Fatalf("closed SDK DraftAssetCreate non-UTF-8 name: got %v, want InvalidArgument field=asset name", err)
+	}
 }
