@@ -20,7 +20,8 @@ func DefaultKeystoreParams() KeystoreParams {
 
 // EncryptKeystore encrypts a recovery phrase's entropy under a password. The phrase and the
 // password are UTF-8 bytes; both slices are overwritten with zeros on return, whatever the
-// outcome, and no Go string is made of them.
+// outcome, and no Go string is made of them. A password slice that an earlier call has wiped is
+// refused with InvalidPassword, so give each call a slice of its own, also when it is tried again.
 func (s *SDK) EncryptKeystore(ctx context.Context, phrase, password []byte, params KeystoreParams) ([]byte, error) {
 	defer clear(phrase)
 	defer clear(password)

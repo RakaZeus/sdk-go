@@ -180,7 +180,8 @@ func (s *SDK) IDAddressPool(ctx context.Context, chain *IDChain, phrase string, 
 }
 
 // IDAccountFromSeed makes the key of a 32-byte seed (a validator's or a second key). The slice is
-// overwritten with zeros on return, whatever the outcome.
+// overwritten with zeros on return, whatever the outcome. A slice that an earlier call has wiped is
+// refused with InvalidSeed: everybody can make the key of 32 zero bytes.
 func (s *SDK) IDAccountFromSeed(ctx context.Context, chain *IDChain, seed []byte) (*IDAccount, error) {
 	defer clear(seed)
 	return s.idAccount(ctx, "idKeySeed", map[string]any{"hrp": chain.Hrp, "seed": secret(seed)})
