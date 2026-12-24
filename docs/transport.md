@@ -66,8 +66,9 @@ supplies one (a missing `finalized` is not false, and never true).
 chain's network. The module holds the state of the wait and never waits itself: Go sends each request
 through the `Transport` (so the relay list, the pacing and the 429 backoff above apply), sleeps
 between two requests (`FinalityWaitOptions.Interval`, two seconds by default) and ends the wait
-with the context. The relay's configuration is read first and held to the chain, and a relay of
-another chain is `WrongChain`. Then the module names what to ask: the transaction in the pool, in its
+with the context. The relays' configurations are read first, in order, and held to the chain: a
+relay of another chain is skipped, and the wait gives `WrongChain` only when no relay serves the
+chain. Then the module names what to ask: the transaction in the pool, in its
 block (`/block/transaction`), and the finalized height (`/network/status`). Only the transaction's own
 view, read in its block, makes it final. The finalized height only says when to read it again.
 If a block lookup needs history v1, the wait asks the responding relay for its options and
@@ -97,8 +98,9 @@ exactly when the answer says the rules are enforced. For now it is read from the
 
 ## The relay's reads and the submission
 
-`IDChain.ConnectRelay(ctx, transport)` reads the relay's `/network/configuration`, holds the answer
-to the chain the profile pins (a relay of another chain is `WrongChain`) and returns an `IDRelay`.
+`IDChain.ConnectRelay(ctx, transport)` reads each relay's `/network/configuration` in order, holds
+the answer to the chain the profile pins (a relay of another chain is skipped; `WrongChain` is the
+error only when no relay serves the chain) and returns an `IDRelay` for the first relay that does.
 A profile that pins only the chain id, or nothing, takes the identity of the network file given to
 `LoadIDChain`, genesis hash included, so the first relay is held to it too.
 `IDRelay.Configuration` is the raw answer from `ConnectRelay`. `IDRelay.DraftOptions(ctx, transport, options)`
