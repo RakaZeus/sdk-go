@@ -319,3 +319,83 @@ func TestReleasedRelayConcurrentReads(t *testing.T) {
 		})
 	}
 }
+
+func TestConnectRelaySkipsAFirstRelayOfAnotherChain(t *testing.T) {
+	s := testSDK(t)
+	ctx := t.Context()
+	fees := tnFile(t, "network-fees.testnet.answer.json")
+	good := testnetConfiguration(t, tnGenesis)
+	other := testnetConfiguration(t, strings.Repeat("0", 64))
+	wrong := newIdentityRelay(t, map[string][]byte{"/network/configuration": other, "/network/fees": fees})
+	right := newIdentityRelay(t, map[string][]byte{"/network/configuration": good, "/network/fees": fees})
+	chainOf := func(urls ...string) (*IDChain, *Transport) {
+		t.Helper()
+		profile := NewIDDevnet(IDDevnetOptions{Relays: urls, ChainID: "17668", GenesisHash: tnGenesis})
+		chain, err := s.LoadIDChain(ctx, profile, testnetNetwork(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = chain.Release(context.Background()) })
+		return chain, transportOf(t, s, TransportOptions{MinInterval: -1}, urls...)
+	}
+	chain, transport := chainOf(wrong.URL+"/api", right.URL+"/api")
+	relay, err := chain.ConnectRelay(ctx, transport)
+	if err != nil {
+		t.Fatalf("connect past a relay of another chain: %v", err)
+	}
+	t.Cleanup(func() { _ = relay.Release(context.Background()) })
+	if string(relay.Configuration) != string(good) {
+		t.Fatalf("configuration %s, want the serving relay's", relay.Configuration)
+	}
+	if _, err := relay.Read(ctx, transport, "networkFees", nil); err != nil {
+		t.Fatalf("a read past a relay of another chain: %v", err)
+	}
+	if wrong.count("/network/fees") != 0 {
+		t.Fatalf("the relay of another chain was asked for fees %d times", wrong.count("/network/fees"))
+	}
+	wrong2 := newIdentityRelay(t, map[string][]byte{"/network/configuration": other, "/network/fees": fees})
+	chain, transport = chainOf(wrong.URL+"/api", wrong2.URL+"/api")
+	if _, err := chain.ConnectRelay(ctx, transport); errorCode(err) != "WrongChain" {
+		t.Fatalf("no relay serving the chain: got %v, want WrongChain", err)
+	}
+	if wrong.count("/network/fees") != 0 || wrong2.count("/network/fees") != 0 {
+		t.Fatal("a relay of another chain was asked for fees")
+	}
+}
+
+func TestWaitFinalSkipsAFirstRelayOfAnotherChain(t *testing.T) {
+	s := testSDK(t)
+	ctx := t.Context()
+	good := finFixture(t, "network-configuration.answer.json")
+	other := finFixture(t, "network-configuration.other-genesis.answer.json")
+	view := finFixture(t, "block-transaction.enforced.answer.json")
+	wrong := newIdentityRelay(t, map[string][]byte{"/network/configuration": other, "/block/transaction": view})
+	right := newIdentityRelay(t, map[string][]byte{"/network/configuration": good, "/block/transaction": view})
+	chainOf := func(urls ...string) (*IDChain, *Transport) {
+		t.Helper()
+		profile := NewIDDevnet(IDDevnetOptions{Relays: urls, ChainID: "27668", GenesisHash: finGenesis})
+		chain, err := s.LoadIDChain(ctx, profile, idNetwork(t, "iceroot-devnet", finGenesis))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = chain.Release(context.Background()) })
+		return chain, transportOf(t, s, TransportOptions{MinInterval: -1}, urls...)
+	}
+	var sleeps finSleeps
+	chain, transport := chainOf(wrong.URL+"/api", right.URL+"/api")
+	result, err := chain.WaitFinal(ctx, transport, finGenTx, FinalityWaitOptions{Block: &finGenesisBlock, Sleep: sleeps.sleep})
+	if err != nil || !result.Final || result.Block != finGenesisBlock {
+		t.Fatalf("a wait past a relay of another chain: %+v %v", result, err)
+	}
+	if wrong.count("/block/transaction") != 0 {
+		t.Fatalf("the relay of another chain was asked for the transaction %d times", wrong.count("/block/transaction"))
+	}
+	wrong2 := newIdentityRelay(t, map[string][]byte{"/network/configuration": other, "/block/transaction": view})
+	chain, transport = chainOf(wrong.URL+"/api", wrong2.URL+"/api")
+	if _, err := chain.WaitFinal(ctx, transport, finGenTx, FinalityWaitOptions{Block: &finGenesisBlock, Sleep: sleeps.sleep}); errorCode(err) != "WrongChain" {
+		t.Fatalf("no relay serving the chain: got %v, want WrongChain", err)
+	}
+	if wrong.count("/block/transaction") != 0 || wrong2.count("/block/transaction") != 0 {
+		t.Fatal("a relay of another chain was asked for the transaction")
+	}
+}
