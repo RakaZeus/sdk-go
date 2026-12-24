@@ -3,6 +3,7 @@ package iceroot
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 )
 
@@ -23,7 +24,7 @@ type FinalityWaitOptions struct {
 	Block *BlockIdentifier
 	// Interval is the time between two requests; zero keeps the default of two seconds, and a negative
 	// value sends the requests without a pause (for tests). A rate limit that names a longer wait is
-	// waited out.
+	// waited out, for at most a minute before the relay is asked again.
 	Interval time.Duration
 	// Sleep replaces the pause between two requests, for tests and for callers with a clock of their
 	// own; it must return early with the context's error when the context ends. The default is a timer.
@@ -53,12 +54,11 @@ type FinalityResult struct {
 
 // finalityStep is what the module says after each answer: what to ask next, or the end of the wait.
 type finalityStep struct {
-	Next              string           `json:"next"`
-	Want              string           `json:"want"`
-	Block             *BlockIdentifier `json:"block"`
-	Reason            string           `json:"reason"`
-	Error             *Error           `json:"error"`
-	RetryAfterSeconds *uint64          `json:"retryAfterSeconds"`
+	Next   string           `json:"next"`
+	Want   string           `json:"want"`
+	Block  *BlockIdentifier `json:"block"`
+	Reason string           `json:"reason"`
+	Error  *Error           `json:"error"`
 }
 
 // defaultFinalityInterval is the pause between two requests of a wait.
@@ -74,7 +74,8 @@ const defaultFinalityInterval = 2 * time.Second
 // It returns when the transaction is final in a block, or when the wait ends without that
 // (FinalityResult.Reason), or with the error that ended it: a relay of another chain (WrongChain), an
 // error of the node that repeating the request does not mend (Node, with its code in the details), a
-// transport failure as the transport reports it, or the context's error.
+// transport failure as the transport reports it, or the context's error. A rate limit does not end it:
+// the same is asked again after the interval, or after the longer wait the relay named.
 //
 // Only the transaction's own view, read in its block, makes it final; the finalized height only says
 // when to read it again. A block that was replaced is noticed when the finalized height reaches the
@@ -107,12 +108,31 @@ func (c *IDChain) WaitFinal(ctx context.Context, t *Transport, transaction strin
 	if sleep == nil {
 		sleep = wait
 	}
+	rest := func(pause time.Duration) error {
+		if pause <= 0 {
+			return nil
+		}
+		return sleep(ctx, pause)
+	}
+	// The transport gives up on a relay that stays rate limited or names a wait beyond the core's
+	// longest. The wait does not: it pauses and sends the same again. Any other error ends it.
+	limited := func(err error) error {
+		seconds, ok := rateLimit(err)
+		if !ok {
+			return err
+		}
+		named := time.Duration(min(seconds, t.limits.MaxRetryAfterMs/1000)) * time.Second
+		return rest(max(interval, named))
+	}
 
 	// The relay's configuration is read first and held to the chain. Every other relay a later
 	// request fails over to is held to the chain before its answer is used.
 	response, from, err := t.sendFrom(ctx, started.Request, nil)
-	if err != nil {
-		return FinalityResult{}, err
+	for err != nil {
+		if err = limited(err); err != nil {
+			return FinalityResult{}, err
+		}
+		response, from, err = t.sendFrom(ctx, started.Request, nil)
 	}
 	checked := map[string]bool{from: true}
 	gate := func(ctx context.Context, url string) error {
@@ -159,7 +179,10 @@ func (c *IDChain) WaitFinal(ctx context.Context, t *Transport, transaction strin
 			return FinalityResult{}, err
 		}
 		if response, err = history.send(ctx, t, request, gate); err != nil {
-			return FinalityResult{}, err
+			if err = limited(err); err != nil {
+				return FinalityResult{}, err
+			}
+			continue
 		}
 		step = finalityStep{}
 		if err = s.call(ctx, "idFinalityWaitFeed", answerArgs(started.Handle, response), &step); err != nil {
@@ -170,18 +193,24 @@ func (c *IDChain) WaitFinal(ctx context.Context, t *Transport, transaction strin
 		if step.Next != "ask" || step.Want == "locate" {
 			continue
 		}
-		pause := interval
-		if step.RetryAfterSeconds != nil {
-			if named := time.Duration(*step.RetryAfterSeconds) * time.Second; named > pause {
-				pause = named
-			}
-		}
-		if pause > 0 {
-			if err = sleep(ctx, pause); err != nil {
-				return FinalityResult{}, err
-			}
+		if err = rest(interval); err != nil {
+			return FinalityResult{}, err
 		}
 	}
+}
+
+// rateLimit reports whether err is the transport's RateLimited, and the seconds the relay named (0
+// when it named none).
+func rateLimit(err error) (uint64, bool) {
+	var limit *Error
+	if !errors.As(err, &limit) || limit.Code != "RateLimited" {
+		return 0, false
+	}
+	var details struct {
+		RetryAfterSeconds uint64 `json:"retryAfterSeconds"`
+	}
+	_ = json.Unmarshal(limit.Details, &details)
+	return details.RetryAfterSeconds, true
 }
 
 // A wait can look up only one block and transaction pair. If that block
