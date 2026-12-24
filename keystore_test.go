@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -385,4 +386,48 @@ func TestKeystoreAccountLeavesNoPhraseOrSeed(t *testing.T) {
 	}
 	absent("refused password", wrong)
 	absent("passphrase after a refusal", []byte(passphrase))
+}
+
+// A slice holds zeros after a call, whatever the outcome. Given to a second call it is refused: it
+// is not taken as a password, nor as the seed of a key that everybody can make.
+func TestASliceThatAnEarlierCallHasWiped(t *testing.T) {
+	ctx := t.Context()
+	s := testSDK(t)
+	chain := testChain(t, s)
+	ended, cancel := context.WithCancel(ctx)
+	cancel()
+	params := KeystoreParams{MemoryKib: 19456, Iterations: 2, Parallelism: 1}
+	wiped := func(what, code string, err error) {
+		t.Helper()
+		var e *Error
+		if !errors.As(err, &e) || e.Code != code || !strings.Contains(string(e.Details), `"wiped"`) {
+			t.Errorf("%s with a wiped slice: %v, want %s", what, err, code)
+		}
+	}
+	// The first call may have worked, or it may never have reached the module.
+	for _, first := range []context.Context{ctx, ended} {
+		seed := bytes.Repeat([]byte{7}, 32)
+		if account, err := s.IDAccountFromSeed(first, chain, seed); err == nil {
+			defer account.Release(ctx)
+		}
+		_, err := s.IDAccountFromSeed(ctx, chain, seed)
+		wiped("IDAccountFromSeed", "InvalidSeed", err)
+
+		password := []byte("right password")
+		_, _ = s.EncryptKeystore(first, []byte(phrase), password, params)
+		_, err = s.EncryptKeystore(ctx, []byte(phrase), password, params)
+		wiped("EncryptKeystore", "InvalidPassword", err)
+	}
+	stored, err := s.EncryptKeystore(ctx, []byte(phrase), []byte("right password"), params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newPassword := []byte("new password")
+	if _, err = s.ChangeKeystorePassword(ctx, stored, []byte("wrong password"), newPassword, params, 65536); errorCode(err) != "WrongPasswordOrCorrupt" {
+		t.Fatal(err)
+	}
+	_, err = s.ChangeKeystorePassword(ctx, stored, []byte("right password"), newPassword, params, 65536)
+	wiped("ChangeKeystorePassword", "InvalidPassword", err)
+	_, err = s.ReencryptKeystore(ctx, stored, newPassword, params, 65536)
+	wiped("ReencryptKeystore", "InvalidPassword", err)
 }
