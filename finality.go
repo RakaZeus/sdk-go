@@ -218,7 +218,8 @@ func (h *waitHistory) send(ctx context.Context, t *Transport, request NodeReques
 			if !ok {
 				query = h.plain
 			}
-			return t.attemptOnce(ctx, url, query, nil)
+			response, err := t.attemptRead(ctx, url, query, nil)
+			return response, false, err
 		})
 		h.from = from
 		return response, err

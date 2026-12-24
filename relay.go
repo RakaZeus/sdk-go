@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"net/http"
 	"slices"
 	"strconv"
 	"sync"
@@ -241,7 +243,7 @@ func (r *IDRelay) exchange(ctx context.Context, t *Transport, url, operation str
 	defer func() {
 		_ = r.sdk.call(context.Background(), "idCallRelease", map[string]any{"call": call.Handle}, nil)
 	}()
-	response, unsent, err := t.attemptOnce(ctx, url, call.Request, retried)
+	response, unsent, repeated, err := t.attemptOnce(ctx, url, call.Request, retried)
 	if err != nil {
 		return nil, NodeResponse{}, unsent, err
 	}
@@ -251,7 +253,23 @@ func (r *IDRelay) exchange(ctx context.Context, t *Transport, url, operation str
 	}
 	var decoded json.RawMessage
 	err = r.sdk.call(ctx, "idCallDecode", map[string]any{"call": call.Handle, "status": response.Status, "headers": headers, "body": response.Body}, &decoded)
-	return decoded, response, false, err
+	return decoded, response, !repeated && submitNodeRefusalUnsent(err), err
+}
+
+// submitNodeRefusalUnsent reports whether err is a decoded node error proving the relay refused a
+// submission before reading the transaction: node_syncing (4000, HTTP 503) or not_supported
+// (5003, HTTP 501).
+func submitNodeRefusalUnsent(err error) bool {
+	var sdkErr *Error
+	if !errors.As(err, &sdkErr) {
+		return false
+	}
+	details, ok := sdkErr.NodeDetails()
+	if !ok {
+		return false
+	}
+	return (details.Status == http.StatusServiceUnavailable && details.Code == nodeErrorCodeSyncing) ||
+		(details.Status == http.StatusNotImplemented && details.Code == nodeErrorCodeNotSupported)
 }
 
 // Read prepares operation (see IDRelay), sends it through t and returns the decoded answer.
@@ -283,11 +301,23 @@ func (r *IDRelay) DraftOptions(ctx context.Context, t *Transport, o IDDraftOptio
 // nonce.
 //
 // Unlike reads, Submit asks the next relay only when the current one certainly did not take the
-// transactions: no connection could be made, the relay serves another chain, or it stays rate
-// limited (HTTP 429). Any other failure (a lost connection, a server error such as the node's
-// "unavailable", a redirect, or an answer that cannot be read) is returned at once because the
-// outcome is unknown: look the transactions up (mempoolTransaction, blockTransaction) or re-send
-// the same signed transactions before creating a new one.
+// transactions:
+//
+//   - the relay fails the chain check (for example WrongChain) before the submission is sent;
+//   - the HTTP client asked for a connection and never obtained one or wrote any request bytes
+//     (DNS failure, connection refused, dial timeout on the client's timeout, untrusted TLS
+//     certificate, non-TLS reply on HTTPS, or unfinished TLS handshake);
+//   - the relay stays rate limited (HTTP 429);
+//   - the relay answers node_syncing (code 4000, HTTP 503) or not_supported (code 5003, HTTP 501).
+//
+// When no later relay takes the transactions, the last relay's answer or error is returned. Any
+// other failure (a lost connection, a client timeout after connecting, an internal client retry
+// such as with Idempotency-Key after an earlier written attempt, a server error such as the node's
+// unavailable (6001) or an empty or HTML 503, a redirect, an unreadable or oversized answer, or an
+// error from a custom HTTPDoer without httptrace hooks) is returned at once because the outcome is
+// unknown. Look the transactions up (mempoolTransaction, blockTransaction) or re-send the same
+// signed transactions before creating a new one; a refusal of a repeated send does not settle an
+// earlier uncertain one.
 func (r *IDRelay) Submit(ctx context.Context, t *Transport, transactions ...IDSignedTransaction) (json.RawMessage, error) {
 	encoded := make([]string, len(transactions))
 	for i, transaction := range transactions {
