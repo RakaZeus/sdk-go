@@ -20,10 +20,11 @@ follows no redirect, whatever its `CheckRedirect` says, and an answer that came 
 than the one asked (a doer of another type that followed a redirect itself) is refused as a
 redirect. `Transport.Send` does not check which chain a relay serves: that is for the caller, from
 the answers, as is checking or retrying uncertain submissions. For `/transaction/submit`,
-`Transport.Send` moves to the next relay only when no connection could be established or the relay
-stays rate limited (HTTP 429), returning any other failure or server error answer immediately so an
-uncertain submission is not sent to another relay (look the transaction up or re-send the same
-signed bytes before making a new one).
+`Transport.Send` moves to the next relay only when the current relay certainly did not take the
+transaction (see the table under [The relay's reads and the submission](#the-relays-reads-and-the-submission)
+below), returning any other failure or server error answer immediately so an uncertain submission is
+not sent to another relay. Look the transaction up or re-send the same signed bytes before making a
+new one; a refusal of a repeated send does not settle an earlier uncertain one.
 
 The transport keeps the core's bounds (`transportLimits`), as its Rust and TypeScript clients do.
 A relay is unavailable for a request when it cannot be reached, when it answers with a redirect,
@@ -122,14 +123,38 @@ broadcast, excess (allowing repeated hashes under pool limits) and invalid (with
 reason). An entry in `invalid` with the refusal `already_in_pool` or `already_confirmed` means
 that transaction was already accepted into the mempool or confirmed on chain: do not treat it as
 not sent or build a replacement transaction at the next nonce. `Submit` (and direct `Read` or
-`Raw` calls with `"submit"`) asks the next relay only when the current relay certainly did not take
-the transactions: no connection could be established (a dial or DNS lookup error before any
-response), the relay serves another chain, or it stays rate limited (HTTP 429). Any other failure
-(a lost connection, a server error such as the node's `unavailable`, a redirect, an oversized or
-unreadable answer, or an error from a custom `HTTPDoer` that does not prove dialing failed) is
-returned at once because the outcome is unknown: look the transactions up (`mempoolTransaction`,
-`blockTransaction`) or re-send the same signed transactions before creating a new one. Reads keep
-their failover across relays.
+`Raw` calls with `"submit"`, as well as `/transaction/submit` through `Transport.Send`) asks the
+next relay only when the current relay certainly did not take the transactions. Whenever there is
+any doubt that the first relay may have taken them, the call stops there and returns the error or
+answer because the outcome is unknown: look the transactions up (`mempoolTransaction`,
+`blockTransaction`) or re-send the same signed transactions before creating a new one. After an
+uncertain failure, a refusal of a repeated send does not settle the first one. If no later relay
+takes the transactions, the last relay's answer or error is returned. Reads keep their failover
+across relays.
+
+| Outcome on current relay | Meaning | Next relay tried? | Reason |
+| --- | --- | --- | --- |
+| Chain check fails before submit (`WrongChain`, unreachable `/network/configuration`, etc.; `IDRelay` only) | Certain not taken | Yes | The submission request is never sent to a relay that fails the chain check. |
+| DNS lookup fails before a connection is obtained | Certain not taken | Yes | `httptrace.GetConn` ran without `GotConn` or any header write; no request bytes were sent. |
+| Connection refused / closed port before a connection is obtained | Certain not taken | Yes | `httptrace.GetConn` ran without `GotConn` or any header write; no request bytes were sent. |
+| Host switched off / packets dropped (dial times out on `http.Client.Timeout` while caller context is live) | Certain not taken | Yes | Timed out before `GotConn`; no request bytes were sent. |
+| Untrusted, expired, or mismatched TLS certificate | Certain not taken | Yes | TLS handshake failed before `GotConn`; no HTTP request bytes were sent. |
+| Non-TLS response on an `https://` relay (for example plain HTTP) | Certain not taken | Yes | TLS handshake failed before `GotConn`; no HTTP request bytes were sent. |
+| TLS handshake never finishes (`TLSHandshakeTimeout` or `http.Client.Timeout` during handshake) | Certain not taken | Yes | Timed out before `GotConn`; no HTTP request bytes were sent. |
+| Persistent HTTP `429` (`RateLimited`, retries spent or `Retry-After` over 60 seconds) | Certain not taken | Yes | The relay refused the request for rate limiting without taking it (unless preceded by an internal client retry after a written attempt). |
+| Node answers `node_syncing` (code `4000`, HTTP `503`) | Certain not taken | Yes | The node answers `node_syncing` before reading the transaction (unless preceded by an internal client retry after a written attempt). |
+| Node answers `not_supported` (code `5003`, HTTP `501`) | Certain not taken | Yes | The relay refuses submission before reading the transaction (unless preceded by an internal client retry after a written attempt). |
+| Caller context canceled or deadline exceeded | Unknown / stopped | No | The caller ended the wait; the context error is returned at once. |
+| Connection dropped after connecting or writing headers (HTTP or HTTPS, before or mid-response) | Unknown | No | The relay may have read and queued the transaction before the connection broke. |
+| Client timeout waiting for a response after connecting | Unknown | No | A connection was obtained (`GotConn`); the relay may have received the transaction. |
+| Internal client retry after a written attempt (for example a caller-set `Idempotency-Key` or `X-Idempotency-Key` repeated by `net/http`), even if the retry cannot connect or receives `429`, `4000`, or `5003` | Unknown | No | The first attempt already wrote to the relay without a verdict; a failed or refused retry does not settle it. |
+| Node answers `unavailable` (code `6001`, HTTP `503`) | Unknown | No | The relay may have queued or forwarded the transaction before timing out. |
+| Any other HTTP `5xx` (empty `503`/`501`, proxy `502`/`503`/`504` HTML, `500`, mismatched status/code such as `500` with `4000` or `503` with `5003`, malformed `503`/`501` JSON) | Unknown | No | The relay or a server in front of it may have taken the transaction before answering. |
+| HTTP `3xx` redirect (refused, or followed by a custom `HTTPDoer`) | Unknown | No | The relay received the request and answered; redirects are never followed. |
+| Oversized response body (over 8 MiB) | Unknown | No | The relay received the request and answered past the read limit. |
+| Unreadable or invalid response body (truncated `200` JSON, non-UTF-8 `200`, empty `422` missing verdicts) | Unknown | No | The relay received the request; its verdict could not be verified (`BadResponse`). |
+| Error from a custom `HTTPDoer` that does not invoke `httptrace.GetConn` | Unknown | No | The transport cannot verify that no connection was obtained or no earlier attempt was written. |
+| Valid verdict (`200` / `422`, including `already_in_pool` / `already_confirmed`) or other `4xx` node refusal (`400`, etc.) | Settled | No | The relay returned a final answer for the submission. |
 
 ## Transaction history v1
 
